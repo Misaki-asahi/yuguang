@@ -1,28 +1,28 @@
 # HANDOFF · 「余光」AI 屏幕行为监测与桌宠提醒工具
 
 > **项目级交接文档。** 上下文快满、或换一个新会话来继续时，先读这一份，再按需读设计文档。
-> 版本 v1.2 ｜ 最后更新 2026-11-09 21:25 ｜ 维护方式见文末第 10 节。
+> 版本 v1.3 ｜ 最后更新 2026-11-28 ｜ 维护方式见文末第 10 节。
 
 ---
 
 ## 0. 一句话现状
 
-**项目已开源并在用**：代码 v0.3.1 正在用户机器上真实运行（每天持续记录），
-设计文档 v1.1 已交付，仓库推到了 GitHub 公开仓库，协作者的桌宠动作包已并入 main。
+**项目已开源并在用**：代码正在用户机器上真实运行（22 天持续记录），阶段 1–4 能力（单测套件、日报内本地金标标注与双向纠错闭环、快慢双轨解耦、多屏先裁后去重、VLM 图文锚定与 `--eval-golden --with-vlm`、控制面板快捷目标预设与小休模式）已全部落地并验证，设计文档 v1.1 已交付。
 
 ```text
 仓库  https://github.com/Misaki-asahi/yuguang    （main 分支，公开）
-本地  E:\deepseek-data\workspaces\DeepSeekProjects\with席（git 已初始化，工作区干净）
-同步  2026-11-09 21:01 从 3651994 快进到 8e0e0e5（PR #2 合并），此后 0 ahead / 0 behind
+本地  E:\deepseek-data\workspaces\DeepSeekProjects\with席（git 已初始化）
 ```
 
-代码在 `focuspet/`，四条命令覆盖日常：
+常用命令覆盖日常与测试：
 
 ```powershell
 python -m focuspet --demo        # 造一天数据出日报，不碰屏幕、不碰真实库
-python -m focuspet               # 正式跑：托盘 + 桌宠
+python -m focuspet               # 正式跑：托盘 + 桌宠 + 本地标注服务
 python -m focuspet --report      # 生成并打开今日日报（同日覆盖）
 python -m focuspet --weekly      # 周报；--monthly 月报
+python -m focuspet --eval-golden # 金标评测（加 --with-vlm 测视觉模型）
+python -m unittest discover -s tests -v  # 单元测试套件
 ```
 
 **当前没有被指派的待办。** 下一步候选见第 8 节。
@@ -58,7 +58,10 @@ python -m focuspet --weekly      # 周报；--monthly 月报
 | `make_diagrams.py` | Pillow 画 5 张示意图（无 matplotlib 依赖） | 改图改这里 |
 | `assets/fig*.png` | 生成的插图，被 docx 引用 | 由脚本覆盖，不手改 |
 | `大纲.docx` | 用户原始构想，11KB | **只读，不要动** |
-| `focuspet/` | **代码实现**（M0–M4 大部分），入口 `python -m focuspet` | 改代码改这里 |
+| `focuspet/` | **代码实现**（M0–M4 已完成，含阶段 1–3 升级），入口 `python -m focuspet` | 改代码改这里 |
+| `focuspet/label_server.py` | 仅监听 `127.0.0.1:18923` 的本地每日账单标注 HTTP 服务 | 改标注回写改这里 |
+| `focuspet/analyze/golden.py` | 金标抽样、增量读写、导入及规则/VLM 离线评测 | 改评测逻辑改这里 |
+| `tests/` | `unittest` 单元测试套件（完全隔离真实库与网络） | 改代码同步补测试 |
 | `focuspet/README.md` | 代码侧的说明：跑法、目录、限制 | 随代码更新 |
 | `focuspet/docs/*.png` | 日报/周报/月报截图，GitHub 首页在用 | 由 `--demo` 后重截 |
 | `focuspet/data/` | 运行时数据：db / shots / reports / logs | 可随时删掉重建；**已 gitignore，绝不入库** |
@@ -111,8 +114,13 @@ python -m focuspet --weekly      # 周报；--monthly 月报
 - **桌宠素材**（v0.3.1，协作者 `yv-bai` 的 PR #2）：手画小熊 → 静态立绘 → 逐帧动作包。`assets/pet/juyuan-pack/` 是 10 个状态、78–80 帧、220×211 画布的 webp 图集（约 6.8 MB，占了仓库大半体积）；`anim/` 负责 manifest 解析、图集切帧、按状态 fps 播放（`AssetStore` 只缓存最近 3 个状态，全预载要几百 MB）；`ui/pet.py` 只做窗口层。素材缺失时逐级回退，clone 下来没素材也能跑。会自己踱步、碰到屏幕边缘掉头、眼睛跟鼠标，`ui.pet_wander` / `ui.pet_speed` 控制
 - **没声明目标时不再说谎**（2026-11-09）：日报和面板都改说「专注未统计（深度工作 X 小时 Y 分）」并附 `[沿用上次：…]`，不再出现「深度工作 4 小时 / 专注 0 分钟」；有目标但没攒出 25 分钟连续段时，写「有 X 的深度工作，但没有一段连续 25 分钟以上」。面板把「沿用上次」提成主按钮、`开始专注…` 降为次要；**启动时当天没目标就直接弹控制面板**并把焦点放到目标声明上（以前只发一条托盘气泡，图标被 Win11 塞进隐藏区就等于没提醒）。判断依据是 `aggregate.metrics` 新增的 `goal_tracked` / `deep_minutes`
 - **运维**：心跳文件、`watchdog.ps1` 看门狗、`autostart.py` 自启（快捷方式放启动文件夹）、截图保留策略清理。2026-11-09 起自启优先指向 `%LOCALAPPDATA%\FocusPet\venv\Scripts\pythonw.exe`（纯英文路径），没有才回退项目 `.venv`；已装好 `Startup\FocusPet.lnk` → 该 pythonw `-m focuspet`，工作目录为仓库根（已实测 `autostart.pythonw()` 解析到 ASCII 路径且存在）
-- **演示隔离**：`--demo` 用独立的 `data/demo.db` + `data/shots-demo/` + `reports/demo.html`，绝不会碰真实数据（有 `assert` 兜底）
+- **演示隔离**：`--demo` 用独立的 `data/demo.db` + `data/shots-demo/` + `reports/demo.html`，绝不会碰真实数据（有 `assert` 兜底），且不注入日报本地标注脚本
 - **离线可用**：除视觉模型外全链路不联网；没配模型时断网无感，配了模型断网则当批降级为规则结果（实测见第 7 节）
+- **阶段 1–3 升级（2026-11-28）**：
+  - **测试与金标体系**：建立 `tests/` 标准库 `unittest` 套件；新增 `analyze/golden.py`（分层抽样 `--export-golden`、规则与 `--with-vlm` 混合评测 `--eval-golden`、基线 diff `--save-baseline`）；新增 `label_server.py`（只监听 `127.0.0.1:18923`）和每日账单 HTML 行内本地标注面板（支持在线直写 `data/golden.json` + 离线 `localStorage` 导出与 `--import-golden`，并修复历史清理后的裂图）。
+  - **快慢双轨与统计修复**：`Scheduler.live_tail_block()` 实现 1 分钟纯规则滑窗快轨，`App._maybe_judge()` 离题提醒不再等 15 分钟 VLM 批次；修复 `Judge` 跨段 `first_ts`/`last_level` 继承与 `l3_daily_cap` 重复弹 L2；取消 `merge_segments` 的 `min(confidence)` 污染，改为同类时长加权与异类短碎片不拉垮宿主；单采样段改按 `poll_sec` 补齐时长。
+  - **阶段 4 交互与闭环（2026-11-28）**：`Judge` 新增 `rest_remaining`/`start_rest`/`end_rest` 小休门控；`ControlPanel` 新增一键快捷目标预设（`ui.goal_presets`）、小休开关按钮与金标进度显示；`FixDialog` 支持切换显示今日全部段并默认将纠错同步沉淀进 `golden.json`；日报标注工具栏新增「同时修正账单分类」可选开关（`apply_to_db`）。
+  - **错位图防护（2026-11-28）**：`golden` 记录 `shot_ts`/`shot_proc` 并在 `--with-vlm` 下自动跳过跨窗口错位图；日报页面在非本窗口截图下显示醒目提示。
 
 > **截图节奏是用户改过的（2026-11-06）**：默认 **600 秒一张**，并关掉「切窗口补拍」
 > （`shot_on_window_change: false`）——不关的话，频繁切窗口会让「每 10 分钟一张」形同虚设。
@@ -292,14 +300,14 @@ $cli  = "E:\deepseek harness\resources\app.asar.unpacked\dsh\node_modules\@deeps
 
 **文档侧没有半成品；代码侧 M0–M4 已可日常用，M5 做了一半。** 按性价比排序：
 
-1. **继续跑，用真实数据打磨规则**（最该做的）—— 每天看日报，分类错了补 `config/rules.yaml`，指标口径不对改 `aggregate.py`
-2. ~~**配视觉模型**~~ —— **2026-11-11 已配**：智谱 `glm-4v-flash`（免费），`FOCUSPET_KEY` 已写进用户环境变量，配置见 `analyze.endpoint/model`。`max_tokens` 只能 ≤1024（写大会被 400）。现在模型只补规则认不出的段，规则越准调用越少；攒几天后用 `--suggest-rules 7` 看候选规则
-3. **GitHub 协作铺开** —— 分支保护规则、加协作者、GitHub Actions 跑 `--demo` 冒烟测试（Linux runner 上可行，demo 不依赖 Windows）
-4. **金标集 100 条** —— 11.7 说的那个本子，是判断「改规则后变好还是变坏」的唯一依据
-5. **M4 收尾** —— 托盘里「开始专注 / 休息」的闭环、日报上的纠错入口（`judge/learn.py` 已有能力，缺 UI）
-6. **M5 剩下的趋势** —— 周报/月报已做；还差跨月趋势折线、年度汇总
-7. **打包成 exe** —— PyInstaller，单文件，启动慢 1 秒可以接受
-8. **精简版 15 页 / 评审 PPT / 成本测算表** —— 只有在要拿去汇报时才做
+1. **继续补全金标并替换/对比更强视觉模型**（最该做的）—— 通过每日账单随手标注 `volatile` 与易错段，用 `--eval-golden --with-vlm` 量化对比 `glm-4v-flash` 与 `qwen-vl-plus` / `gpt-4o-mini`，效果稳后可打开 `analyze.trust_vlm_volatile: true`。
+2. ~~**配视觉模型**~~ —— **2026-11-11 已配**；**2026-11-28** 补齐图文锚定与 `match_goal` 窗口上下文。
+3. **GitHub 协作铺开** —— 分支保护规则、加协作者、GitHub Actions 跑 `unittest` 与 `--demo` 冒烟测试。
+4. ~~**金标集 100 条 + 单元测试 + 日报纠错/标注入口**~~ —— **2026-11-28 已落地基础设施**：100 条抽样草稿已导出，日报 HTML 已内置本地标注直写面板，26 个单元测试全过；仅需日常继续补全标注样本。
+5. **M4 收尾** —— 托盘里「开始专注 / 休息」的闭环（日报内本地标注入口已完成）。
+6. **M5 剩下的趋势** —— 周报/月报已做；还差跨月趋势折线、年度汇总。
+7. **打包成 exe** —— PyInstaller `onedir` 模式，彻底解决中文路径环境问题与托盘显示名。
+8. **精简版 15 页 / 评审 PPT / 成本测算表** —— 只有在要拿去汇报时才做。
 
 ---
 

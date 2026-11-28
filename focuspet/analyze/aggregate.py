@@ -52,11 +52,13 @@ def merge_segments(segments: list[dict], gap: int = 180, min_len: int = 60) -> l
     for s in items:
         if out and same_kind(out[-1], s) and s["start_ts"] - out[-1]["end_ts"] <= gap:
             last = out[-1]
-            last["end_ts"] = max(last["end_ts"], s["end_ts"])
-            last["confidence"] = min(float(last.get("confidence") or 0),
-                                     float(s.get("confidence") or 0))
+            d1, d2 = max(1, _dur(last)), max(1, _dur(s))
+            c1 = float(last.get("confidence") or 0)
+            c2 = float(s.get("confidence") or 0)
+            last["confidence"] = round((c1 * d1 + c2 * d2) / (d1 + d2), 4)
             if _dur(s) > _dur(last) and s.get("activity"):
                 last["activity"] = s["activity"]
+            last["end_ts"] = max(last["end_ts"], s["end_ts"])
             if not last.get("shot_ref"):
                 last["shot_ref"] = s.get("shot_ref")
         else:
@@ -86,14 +88,17 @@ def merge_segments(segments: list[dict], gap: int = 180, min_len: int = 60) -> l
         else:
             pick_prev = False
 
+        host = prev if pick_prev else nxt
+        if same_kind(host, s):
+            d_host, d_s = max(1, _dur(host)), max(1, _dur(s))
+            c_host = float(host.get("confidence") or 0)
+            c_s = float(s.get("confidence") or 0)
+            host["confidence"] = round((c_host * d_host + c_s * d_s) / (d_host + d_s), 4)
+
         if pick_prev:
             prev["end_ts"] = max(prev["end_ts"], s["end_ts"])
-            prev["confidence"] = min(float(prev.get("confidence") or 0),
-                                     float(s.get("confidence") or 0))
         else:
             nxt["start_ts"] = min(nxt["start_ts"], s["start_ts"])
-            nxt["confidence"] = min(float(nxt.get("confidence") or 0),
-                                    float(s.get("confidence") or 0))
             if not nxt.get("shot_ref"):
                 nxt["shot_ref"] = s.get("shot_ref")
         out.pop(i)

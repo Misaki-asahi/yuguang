@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QHBoxLayout, QInputDialog,
                                QVBoxLayout, QWidget)
 
 from .. import autostart, config, goalkind
+from ..analyze import golden
 from ..analyze.aggregate import fmt_duration, metrics
 from ..capture.store import day_of
 from ..log import get
@@ -94,6 +95,26 @@ class ControlPanel(QWidget):
         self.btn_carry.hide()
         root.addWidget(self.btn_carry)
 
+        # 快捷目标预设 + 小休开关：一键切换工作/学习/放松，减少反复打字
+        row_quick = QHBoxLayout()
+        presets = list(self.app.cfg["ui"].get("goal_presets") or [])[:3]
+        self._preset_buttons = []
+        for p in presets:
+            lbl = str(p.get("label") or p.get("text") or "").strip()
+            txt = str(p.get("text") or lbl).strip()
+            knd = str(p.get("kind") or "auto").strip()
+            if not lbl:
+                continue
+            b = QPushButton(lbl)
+            b.clicked.connect(lambda _=False, t=txt, k=knd: self._apply_preset(t, k))
+            row_quick.addWidget(b)
+            self._preset_buttons.append(b)
+        rest_mins = int(self.app.cfg["judge"].get("rest_minutes", 10))
+        self.btn_rest = QPushButton(f"小休 {rest_mins} 分钟")
+        self.btn_rest.clicked.connect(self._toggle_rest)
+        row_quick.addWidget(self.btn_rest)
+        root.addLayout(row_quick)
+
         self.lbl_stats = QLabel("")
         self.lbl_stats.setObjectName("stats")
         self.lbl_stats.setWordWrap(True)
@@ -164,7 +185,23 @@ class ControlPanel(QWidget):
             m = metrics(blocks)
             goal = self.app.store.active_goal()
 
-            self.lbl_state.setText("已暂停" if self.app.paused else "正在记录")
+            rem = 0
+            judge = getattr(self.app, "judge", None)
+            if judge is not None and hasattr(judge, "rest_remaining"):
+                rem = judge.rest_remaining()
+            if self.app.paused:
+                self.lbl_state.setText("已暂停")
+            elif rem > 0:
+                self.lbl_state.setText(f"小休中（剩 {max(1, (rem + 59) // 60)} 分钟）")
+            else:
+                self.lbl_state.setText("正在记录")
+
+            rest_mins = int(self.app.cfg["judge"].get("rest_minutes", 10))
+            if hasattr(self, "btn_rest"):
+                self.btn_rest.setText(
+                    f"结束小休（剩 {max(1, (rem + 59) // 60)} 分）" if rem > 0
+                    else f"小休 {rest_mins} 分钟"
+                )
             if goal:
                 gk = goal["kind"] if "kind" in goal.keys() else "auto"
                 suffix = "" if gk == "auto" else f"（{goalkind.label(gk)}）"
@@ -196,11 +233,13 @@ class ControlPanel(QWidget):
             # 没声明目标时「深度专注 0 分钟」是误导：那是没测量，不是没干活
             focus_txt = (fmt_duration(m["focus_minutes"]) if m.get("goal_tracked")
                          else f"未统计（深度工作 {fmt_duration(m['deep_minutes'])}）")
+            labeled_cnt, total_cnt = golden.stats_summary()
+            golden_line = f"\n金标集：已标 {labeled_cnt} / {total_cnt} 条" if total_cnt else ""
             self.lbl_stats.setText(
                 f"在电脑前 {fmt_duration(m['total_minutes'])}　"
                 f"深度专注 {focus_txt}\n"
                 f"消耗 {fmt_duration(m['consumption_minutes'])}　"
-                f"切换 {m['switches']} 次　有效比 {m['effective_ratio'] * 100:.0f}%")
+                f"切换 {m['switches']} 次　有效比 {m['effective_ratio'] * 100:.0f}%{golden_line}")
             self.btn_pause.setText("继续采集" if self.app.paused else "暂停采集")
             if not self.app.paused:
                 self.chk_autostart.setChecked(autostart.is_installed())
@@ -239,7 +278,28 @@ class ControlPanel(QWidget):
         if ok and text.strip():
             self.app.store.set_goal(text.strip(),
                                     kind=str(self.goal_kind.currentData() or "auto"))
+            judge = getattr(self.app, "judge", None)
+            if judge is not None and hasattr(judge, "end_rest"):
+                judge.end_rest()
             self.refresh()
+
+    def _apply_preset(self, text: str, kind: str) -> None:
+        """点击快捷目标预设：直接切换目标与类型，并结束小休。"""
+        self.app.store.set_goal(text, kind=kind)
+        judge = getattr(self.app, "judge", None)
+        if judge is not None and hasattr(judge, "end_rest"):
+            judge.end_rest()
+        self.refresh()
+
+    def _toggle_rest(self) -> None:
+        judge = getattr(self.app, "judge", None)
+        if judge is None or not hasattr(judge, "rest_remaining"):
+            return
+        if judge.rest_remaining() > 0:
+            judge.end_rest()
+        else:
+            judge.start_rest()
+        self.refresh()
 
     def _change_pet_mode(self, _index: int) -> None:
         """桌宠显示层级：立即生效并写回 config.yaml。"""

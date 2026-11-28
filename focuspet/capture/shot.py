@@ -44,6 +44,39 @@ def is_black(img: Image.Image, threshold: float = 8.0) -> bool:
         return False
 
 
+def _pick_monitor(
+    monitors: list[dict],
+    rect: tuple[int, int, int, int] | None,
+    default_idx: int = 1,
+) -> dict:
+    """根据前台窗口矩形挑所在物理显示器；拿不到或无重叠时回退 default_idx。"""
+    if not monitors:
+        return {"left": 0, "top": 0, "width": 1920, "height": 1080}
+    idx = default_idx if 0 < default_idx < len(monitors) else (1 if len(monitors) > 1 else 0)
+    fallback = monitors[idx]
+    phys = monitors[1:] if len(monitors) > 1 else monitors
+    if not rect:
+        return fallback
+
+    l, t, r, b = (int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3]))
+    cx, cy = (l + r) // 2, (t + b) // 2
+    for m in phys:
+        ml, mt = int(m.get("left", 0)), int(m.get("top", 0))
+        mr, mb = ml + int(m.get("width", 0)), mt + int(m.get("height", 0))
+        if ml <= cx < mr and mt <= cy < mb:
+            return m
+
+    best, best_area = None, 0
+    for m in phys:
+        ml, mt = int(m.get("left", 0)), int(m.get("top", 0))
+        mr, mb = ml + int(m.get("width", 0)), mt + int(m.get("height", 0))
+        area = max(0, min(r, mr) - max(l, ml)) * max(0, min(b, mb) - max(t, mt))
+        if area > best_area:
+            best_area = area
+            best = m
+    return best if best is not None else fallback
+
+
 class Capturer:
     """一次采集会话持有同一个 mss 实例：反复创建开销明显。"""
 
@@ -66,14 +99,10 @@ class Capturer:
             self._sct = mss.mss()
         return self._sct
 
-    def grab(self) -> Image.Image | None:
+    def grab(self, rect: tuple[int, int, int, int] | None = None) -> Image.Image | None:
         try:
             sct = self._ensure()
-            idx = int(self.screens[0])
-            monitors = sct.monitors
-            if idx >= len(monitors):
-                idx = 1
-            mon = monitors[idx]
+            mon = _pick_monitor(sct.monitors, rect, int(self.screens[0]))
             self._origin = (int(mon.get("left", 0)), int(mon.get("top", 0)))
             raw = sct.grab(mon)
             return Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
@@ -83,22 +112,13 @@ class Capturer:
     # ---------------------------------------------------------------- 主路径
     def shot(self, now: float | None = None,
              rect: tuple[int, int, int, int] | None = None) -> tuple[str, int] | None:
-        """截一张、去个重、存下来，返回 (相对路径, dhash)。
+        """截一张、先裁剪、再去重并存下来，返回 (相对路径, dhash)。
 
-        rect 是前台窗口的屏幕矩形：给了就只留这个窗口——同样的 1280 像素
-        全给一个窗口，比全屏缩下来清楚得多，模型读正文才读得动。
-        None 表示这一帧不该存：截图失败 / 全黑 / 与上一帧几乎是同一画面。
+        先按前台窗口裁剪（或裁掉任务栏）再算 dHash 与黑屏检测，避免小窗口翻页被全屏背景吞掉。
         """
-        img = self.grab()
+        img = self.grab(rect=rect)
         if img is None:
             return None
-        if is_black(img):
-            return None
-
-        h = dhash(img)
-        if self._last_hash is not None and hamming(h, self._last_hash) <= 6:
-            return None
-        self._last_hash = h
 
         cropped = False
         if rect:
@@ -118,6 +138,14 @@ class Capturer:
             box = (int(w * l), int(hgt * t), int(w * r), int(hgt * b))
             if box != (0, 0, w, hgt):
                 img = img.crop(box)
+
+        if is_black(img):
+            return None
+
+        h = dhash(img)
+        if self._last_hash is not None and hamming(h, self._last_hash) <= 6:
+            return None
+        self._last_hash = h
 
         img.thumbnail((self.max_side, self.max_side))
 

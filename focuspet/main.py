@@ -55,6 +55,7 @@ class App:
         self._last_shot = float(self.store.last_shot_ts())
         self._shot_win = None          # 上一张截图拍的是哪个窗口
         self._last_report_day = ""
+        self.label_server = None
 
     # ---------------------------------------------------------------- 通知
     def _notify(self, level: int, text: str) -> None:
@@ -100,16 +101,19 @@ class App:
             due = (now - self._last_shot) >= float(cap.get("shot_interval_sec", 600))
             changed = (cap.get("shot_on_window_change", True)
                        and self._last_win is not None and win.key() != self._last_win)
-            # 切过去停住了再补一张：截图只有 10 分钟一张时，报告里的图经常
-            # 是十分钟前另一个窗口的画面（「进程 Qoder、图里是微信」）。
+            # 切过去停住了再补一张：volatile/unknown 窗口内容多变，缩短补拍冷却到 60s
+            fast_settle = (self.rules.is_volatile(win.proc)
+                           or self.rules.classify(win.proc, title, win.parent).category == "unknown")
+            settle_gap = (float(cap.get("volatile_settle_gap_sec", 60))
+                          if fast_settle else float(cap.get("shot_settle_gap_sec", 120)))
             settled = (cap.get("shot_on_window_settle", True)
                        and win.key() != self._shot_win
                        and (now - self._key_changed_at) >= 5
-                       and (now - self._last_shot) >= float(cap.get("shot_settle_gap_sec", 120)))
+                       and (now - self._last_shot) >= settle_gap)
             if due or changed or settled:
                 self._last_shot = now
                 self._shot_win = win.key()
-                if winmod.is_fullscreen(win.hwnd):
+                if not cap.get("shot_fullscreen", False) and winmod.is_fullscreen(win.hwnd):
                     log.debug("全屏窗口跳过截图：%s", win.proc)
                 else:
                     rect = None
@@ -167,28 +171,29 @@ class App:
                 log.error("分析异常：%s", traceback.format_exc(limit=2))
             self._sleep(60)
 
-    def _maybe_judge(self) -> None:
-        day = day_of(time.time())
+    def _maybe_judge(self, now: int | None = None) -> None:
+        now = int(now or time.time())
+
+        # 快轨（离题提醒）：不等待 15 分钟 VLM 批次，直接用最近 30 分钟采样的本地规则滑窗
+        tail = self.scheduler.live_tail_block(now=now)
+        if tail and now - int(tail["end_ts"]) <= JUDGE_STALE_SEC \
+                and tail["category"] in CONSUMING:
+            self.intervener.check(tail, now)
+            return
+
+        # 慢轨（正向反馈）：仍基于落库的完整 block，确保长专注段起点不被滑窗截断
+        day = day_of(now)
         blocks = self.store.blocks(day)
         if not blocks:
             return
         last = dict(blocks[-1])
-        now = int(time.time())
-
-        # 只对「还在发生」的段落判定：一段结束两分钟以上就不该再弹提醒
         if now - int(last["end_ts"]) > JUDGE_STALE_SEC:
             return
-
-        if last["category"] not in CONSUMING:
-            # 正向反馈：一段够长的深度工作结束，说句好话（不打扰，只是让桌宠别只会骂人）
-            if last["category"] == "deep_work":
-                try:
-                    self.intervener.praise(last, now)
-                except Exception:
-                    log.debug("正向反馈失败，忽略")
-            return
-
-        self.intervener.check(last, now)
+        if last["category"] == "deep_work":
+            try:
+                self.intervener.praise(last, now)
+            except Exception:
+                log.debug("正向反馈失败，忽略")
 
     # ---------------------------------------------------------------- 日报
     def report_loop(self) -> None:
@@ -300,7 +305,12 @@ class App:
     # ---------------------------------------------------------------- 启停
     def start(self) -> None:
         import threading
+        from .label_server import LabelServer
+
         self.maintenance()
+        port = int(self.cfg.get("report", {}).get("label_port", 18923))
+        self.label_server = LabelServer(self.store, self.rules, port=port)
+        self.label_server.start()
         self.threads = [
             threading.Thread(target=self.capture_loop, name="capture", daemon=True),
             threading.Thread(target=self.analysis_loop, name="analyze", daemon=True),
@@ -313,6 +323,9 @@ class App:
 
     def stop(self) -> None:
         self._stop = True
+        if self.label_server is not None:
+            self.label_server.stop()
+            self.label_server = None
         self.capturer.close()
         for t in getattr(self, "threads", []):
             t.join(timeout=2)
@@ -467,6 +480,22 @@ def build_parser() -> argparse.ArgumentParser:
                    help="让模型按今日目标重判各时间块的 on_task")
     p.add_argument("--reclassify", nargs="?", const="today", metavar="YYYY-MM-DD",
                    help="用当前规则重跑某天的分类（默认今天），历史时间块会更新")
+    p.add_argument("--export-golden", nargs="?", const=100, type=int, metavar="N",
+                   help="从真实数据库分层抽样导出 N 条金标草稿（默认 100 条）")
+    p.add_argument("--force-golden", action="store_true",
+                   help="配合 --export-golden：允许覆盖已有的金标文件")
+    p.add_argument("--eval-golden", nargs="?", const="default", metavar="PATH",
+                   help="用当前规则离线评测金标集准确率并输出报告")
+    p.add_argument("--with-vlm", action="store_true",
+                   help="配合 --eval-golden：启用 rules+vlm 混合评测（会按配置调用视觉模型）")
+    p.add_argument("--save-baseline", action="store_true",
+                   help="配合 --eval-golden：将本次评测结果保存为对比基线")
+    p.add_argument("--import-golden", metavar="PATH",
+                   help="从日报导出的标注 JSON 批量导入到金标集")
+    p.add_argument("--render-all-reports", action="store_true",
+                   help="重新渲染库里所有日期的每日账单 HTML（接入本地标注控件）")
+    p.add_argument("--label-server", action="store_true",
+                   help="前台启动本地每日账单标注 HTTP 服务（默认 127.0.0.1:18923）")
     p.add_argument("--weekly", action="store_true", help="生成本周周报并打开")
     p.add_argument("--monthly", action="store_true", help="生成本月月报并打开")
     p.add_argument("--no-open", action="store_true",
@@ -547,6 +576,84 @@ def main(argv: list[str] | None = None) -> int:
         day = day_of(time.time()) if args.reclassify == "today" else args.reclassify
         _cmd_reclassify(cfg, store, day)
         store.close()
+        return 0
+
+    if args.export_golden:
+        from .analyze import golden
+        store = Store()
+        try:
+            info = golden.export_draft(
+                store, RuleSet(), count=args.export_golden, overwrite=args.force_golden
+            )
+            strata_str = "，".join(f"{k}:{v}" for k, v in info["strata"].items())
+            print(f"金标草稿已导出：{info['path']}（共 {info['count']} 条，分层：{strata_str}）")
+        except FileExistsError as exc:
+            print(str(exc))
+        finally:
+            store.close()
+        return 0
+
+    if args.eval_golden:
+        from .analyze import golden, vlm
+        if args.with_vlm and not vlm.enabled(cfg):
+            print("未启用视觉模型或未设置 API Key，无法使用 --with-vlm。")
+            return 1
+        gpath = None if args.eval_golden == "default" else args.eval_golden
+        try:
+            res = golden.evaluate(
+                golden_path=gpath,
+                ruleset=RuleSet(),
+                cfg=cfg,
+                with_vlm=args.with_vlm,
+                save_baseline=args.save_baseline,
+            )
+            print(golden.format_report(res))
+        except FileNotFoundError:
+            print("未找到金标文件，请先运行 python -m focuspet --export-golden 生成草稿。")
+        return 0
+
+    if args.import_golden:
+        from .analyze import golden
+        store = Store()
+        try:
+            res = golden.import_labels(store, RuleSet(), args.import_golden)
+            print(f"导入完成：新增/更新 {res['imported']} 条，当前总计已标 {res['total_labeled']} 条")
+        finally:
+            store.close()
+        return 0
+
+    if args.render_all_reports:
+        from .report.render import render_day
+        store = Store()
+        try:
+            with store._lock:
+                days = [r["date"] for r in store.conn.execute(
+                    "SELECT DISTINCT date FROM block ORDER BY date"
+                )]
+            for d in days:
+                render_day(cfg, store, d, open_browser=False)
+            print(f"已刷新 {len(days)} 天的每日账单：{', '.join(days)}")
+        finally:
+            store.close()
+        return 0
+
+    if args.label_server:
+        from .label_server import LabelServer
+        store = Store()
+        port = int(cfg.get("report", {}).get("label_port", 18923))
+        srv = LabelServer(store, RuleSet(), port=port)
+        if not srv.start():
+            store.close()
+            return 1
+        print(f"本地标注服务运行中：http://127.0.0.1:{srv.port}（按 Ctrl+C 停止）")
+        try:
+            while True:
+                time.sleep(1)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            srv.stop()
+            store.close()
         return 0
 
     if args.weekly or args.monthly:

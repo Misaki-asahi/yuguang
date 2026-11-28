@@ -27,11 +27,11 @@ Windows 桌面端，Python 实现。记录你实际在用什么窗口，用规�
 
 | 模块 | 说明 |
 |---|---|
-| 采集 | 每 5 秒记前台窗口（标题/进程），每 10 分钟截一张图，dHash 去重，敏感应用跳过 |
-| 分析 | 46 条 YAML 规则（零成本）优先；只有规则认不出的段才交给视觉模型 |
-| 聚合 | 把碎片合成人类可读的时间块，补灰段表示断档，绝不插值 |
-| 提醒 | 六道门全过才提醒（目标 → 豁免 → 消耗类 → 置信度 → 持续 3 分钟 → 冷却），L1–L4 分级 |
-| 日报 | 每天 22:00，一句话结论 + 指标 + 时间轴 + 可点开的证据 |
+| 采集 | 每 5 秒记前台窗口（标题/进程/父进程），每 10 分钟及切窗停住补拍；多屏定位，先裁剪窗口再 dHash 去重，敏感应用跳过 |
+| 分析 | 59 条 YAML 规则（零成本）优先；仅规则认不出与 `volatile` 段交给视觉模型（图文交错时间锚点） |
+| 聚合 | 把碎片合成人类可读的时间块（时长加权置信度），补灰段表示断档，绝不插值 |
+| 提醒 | 快慢双轨：白天走 1 分钟规则滑窗快轨（延迟 ≤1 分钟），六道门全过才提醒，L1–L3 分级与正向夸奖 |
+| 日报 | 每天 22:00，一句话结论 + 指标 + 时间轴 + 可点开的证据，内置本地标注面板（可同步修正账单） |
 | 周报/月报 | 每周日 / 每月最后一天，跟日报同一时间出，从时间块汇总，带与上周期对比 |
 | 桌宠 | 菊鸳动作包（webp 逐帧）；显示层级可选「始终置顶 / 只在桌面显示 / 不显示」；跑偏时探头说话，专注够久时也会夸一句 |
 
@@ -110,9 +110,13 @@ analyze:
 ```powershell
 python -m focuspet --headless          # 无界面常驻
 python -m focuspet --report            # 生成并打开今天的日报
+python -m focuspet --render-all-reports # 刷新库里全部历史日报
 python -m focuspet --weekly            # 生成并打开本周周报
 python -m focuspet --monthly           # 生成并打开本月月报
+python -m focuspet --export-golden 100 # 抽样导出 100 条金标草稿
+python -m focuspet --eval-golden       # 离线评测金标集（加 --with-vlm 测视觉模型）
 python -m focuspet --duration 60       # 跑 60 秒自检后退出
+python -m unittest discover -s tests -v # 运行单元测试
 ```
 
 ---
@@ -139,13 +143,15 @@ python -m focuspet --duration 60       # 跑 60 秒自检后退出
 
 ```text
 focuspet/            程序本体（下面的目录都在这一层里）
-├─ capture/          窗口探针、截图、SQLite
-├─ analyze/          规则表、模型客户端、批次调度、聚合
+├─ capture/          窗口探针、多屏截图、SQLite
+├─ analyze/          规则表、模型客户端、批次调度、聚合、金标评测
 ├─ judge/            判定链、分级干预、文案
-├─ report/           日报 / 周报 / 月报模板与渲染
-├─ ui/               托盘、桌宠、设置面板
-└─ config/rules.yaml 46 条分类规则（改规则不用改代码）
+├─ report/           日报 / 周报 / 月报模板与渲染（内置本地标注）
+├─ ui/               托盘、桌宠、设置面板、纠错弹窗
+├─ label_server.py   本地 127.0.0.1 标注服务（供日报 HTML 回写金标）
+└─ config/rules.yaml 59 条分类规则与 volatile 列表（改规则不用改代码）
 
+tests/               标准库 unittest 单元测试套件（不碰真实库与网络）
 content/             设计文档的 Markdown 源文
 build_doc.py         把 content/*.md 渲染成 Word
 make_diagrams.py     用 Pillow 画文档里的示意图

@@ -1,0 +1,263 @@
+# -*- coding: utf-8 -*-
+import copy
+import tempfile
+import time
+import unittest
+from datetime import datetime
+from pathlib import Path
+from unittest.mock import patch
+
+from focuspet import config, goalkind
+from focuspet.capture.store import Store, day_of
+from focuspet.judge.engine import Judge
+from focuspet.judge.intervene import Intervener, PRAISE_DAILY_CAP
+
+
+def _ts(hour: int, minute: int = 0) -> int:
+    return int(datetime(2026, 11, 20, hour, minute, 0).timestamp())
+
+
+class TestJudge(unittest.TestCase):
+    def test_goalkind_classification(self):
+        self.assertEqual(goalkind.guess("看 Python 网课视频"), "study")
+        self.assertEqual(goalkind.guess("晚上放松追剧"), "leisure")
+        self.assertEqual(goalkind.guess("修复调度器bug"), "auto")
+        self.assertEqual(goalkind.effective("auto", "修复bug"), "work")
+        self.assertTrue(goalkind.allows("study", "看网课", "entertainment"))
+        self.assertFalse(goalkind.allows("work", "写代码", "entertainment"))
+        self.assertTrue(goalkind.allows("leisure", "休息", "aimless"))
+
+    def test_judge_chain_gates_and_escalation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            cfg = copy.deepcopy(config.DEFAULTS)
+            with patch.object(config, "PENDING_JSONL", t / "pending.jsonl"):
+                store = Store(t / "judge.db")
+                try:
+                    j = Judge(cfg, store)
+                    now = _ts(14, 10)
+                    ent_block = {
+                        "id": 1,
+                        "start_ts": _ts(14, 5),
+                        "end_ts": now,
+                        "category": "entertainment",
+                        "activity": "看视频",
+                        "proc": "msedge.exe",
+                        "confidence": 0.9,
+                    }
+
+                    # 1) 无目标时不提醒
+                    self.assertEqual(j.evaluate(ent_block, now).level, 0)
+
+                    # 设置 study 目标时放行 entertainment
+                    store.set_goal("看数学网课", ts=_ts(14, 0), kind="study")
+                    self.assertEqual(j.evaluate(ent_block, now).level, 0)
+
+                    # 切换回 work 目标
+                    store.set_goal("写余光测试", ts=_ts(14, 1), kind="work")
+
+                    # 2) 非消耗类放行
+                    work_block = dict(ent_block, category="deep_work")
+                    self.assertEqual(j.evaluate(work_block, now).level, 0)
+
+                    # 3) 置信度 < 0.7 放行
+                    low_conf = dict(ent_block, confidence=0.65)
+                    self.assertEqual(j.evaluate(low_conf, now).level, 0)
+
+                    # 4) 时长 < 3 分钟放行
+                    short_block = dict(ent_block, start_ts=_ts(14, 8))
+                    self.assertEqual(j.evaluate(short_block, now).level, 0)
+
+                    # 5) 正常触发 L1 -> 2 分钟后升 L2 -> 3 分钟后升 L3
+                    v1 = j.evaluate(ent_block, now)
+                    self.assertEqual(v1.level, 1)
+                    j.note_alert(v1, now)
+
+                    # 冷却期同级不重复响（1 分钟后仍不够升级）
+                    self.assertEqual(j.evaluate(ent_block, now + 60).level, 0)
+
+                    # 2 分钟后升 L2
+                    v2 = j.evaluate(ent_block, now + 125)
+                    self.assertEqual(v2.level, 2)
+                    j.note_alert(v2, now + 125)
+
+                    # 3 分钟后升 L3
+                    v3 = j.evaluate(ent_block, now + 185)
+                    self.assertEqual(v3.level, 3)
+                    j.note_alert(v3, now + 185)
+
+                    # 已达 L3 后短间隔内不重复响；间隔超过 300s 重置为新一段离题（L1）并正常升 L2/L3
+                    self.assertEqual(j.evaluate(ent_block, now + 185 + 200).level, 0)
+                    t_ep2 = now + 185 + 650
+                    v_ep2_1 = j.evaluate(ent_block, t_ep2)
+                    self.assertEqual(v_ep2_1.level, 1)
+                    j.note_alert(v_ep2_1, t_ep2)
+
+                    v_ep2_2 = j.evaluate(ent_block, t_ep2 + 125)
+                    self.assertEqual(v_ep2_2.level, 2)
+                    j.note_alert(v_ep2_2, t_ep2 + 125)
+
+                    v_ep2_3 = j.evaluate(ent_block, t_ep2 + 185)
+                    self.assertEqual(v_ep2_3.level, 3)
+
+                    # 6) 临时豁免
+                    today = datetime.fromtimestamp(now).strftime("%Y-%m-%d")
+                    store.kv_set(f"exempt:{today}", ["msedge.exe"])
+                    self.assertEqual(j.evaluate(ent_block, now + 185 + 650).reason, "exempt")
+
+                    # 7) l3_daily_cap 触发：本段已达 L2 时降级成 2 <= last_level(2)，应被冷却拦截，不再重复刷 L2
+                    store.kv_set(f"exempt:{today}", [])
+                    store.kv_set(
+                        "cooldown:entertainment",
+                        {
+                            "day": today,
+                            "first_ts": now,
+                            "last": now + 120,
+                            "last_level": 2,
+                            "l3_today": 5,
+                        },
+                    )
+                    v_cap = j.evaluate(ent_block, now + 200)
+                    self.assertEqual(v_cap.level, 0)
+
+                    store.kv_set(
+                        "cooldown:entertainment",
+                        {
+                            "day": today,
+                            "first_ts": now,
+                            "last": now + 60,
+                            "last_level": 1,
+                            "l3_today": 5,
+                        },
+                    )
+                    v_cap2 = j.evaluate(ent_block, now + 200)
+                    self.assertEqual(v_cap2.level, 2)
+
+                    # 8) 总开关关闭
+                    cfg_off = copy.deepcopy(cfg)
+                    cfg_off["judge"]["enabled"] = False
+                    self.assertEqual(Judge(cfg_off, store).evaluate(ent_block, now + 900).level, 0)
+
+                    # 9) 小休模式门控：进入小休后静音，到期后恢复，提前结束也立即恢复
+                    t_rest = now + 2000
+                    j.start_rest(10, now=t_rest)
+                    self.assertGreater(j.rest_remaining(t_rest), 0)
+                    v_rest = j.evaluate(ent_block, t_rest + 60)
+                    self.assertEqual(v_rest.level, 0)
+                    self.assertEqual(v_rest.reason, "resting")
+                    # 超过 10 分钟后恢复提醒
+                    self.assertGreater(j.evaluate(ent_block, t_rest + 610).level, 0)
+                    # 主动结束小休立即恢复
+                    j.start_rest(10, now=t_rest + 700)
+                    j.end_rest()
+                    self.assertEqual(j.rest_remaining(t_rest + 710), 0)
+                    self.assertGreater(j.evaluate(ent_block, t_rest + 710).level, 0)
+                finally:
+                    store.close()
+
+    def test_intervener_check_and_praise(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            cfg = copy.deepcopy(config.DEFAULTS)
+            with patch.object(config, "PENDING_JSONL", t / "pending.jsonl"):
+                store = Store(t / "intervene.db")
+                try:
+                    events = []
+                    j = Judge(cfg, store)
+                    iv = Intervener(cfg, store, j, notifier=lambda lvl, txt: events.append((lvl, txt)))
+                    now = _ts(15, 10)
+                    store.set_goal("做项目", ts=_ts(15, 0), kind="work")
+
+                    res = iv.check(
+                        {
+                            "id": 9,
+                            "start_ts": _ts(15, 5),
+                            "end_ts": now,
+                            "category": "entertainment",
+                            "activity": "玩游戏",
+                            "proc": "game.exe",
+                            "confidence": 0.95,
+                        },
+                        now=now,
+                    )
+                    self.assertIsNotNone(res)
+                    self.assertEqual(res["level"], 1)
+                    self.assertEqual(len(events), 1)
+                    self.assertEqual(len(store.interventions(day_of(time.time()))), 1)
+
+                    # praise: <25 分钟不夸
+                    self.assertIsNone(iv.praise({"start_ts": _ts(15, 15), "end_ts": _ts(15, 30)}, now=_ts(15, 30)))
+
+                    # ≥25 分钟夸一次，同一段不重复夸，每日最多 PRAISE_DAILY_CAP 次
+                    deep = {"start_ts": _ts(16, 0), "end_ts": _ts(16, 30)}
+                    self.assertIsNotNone(iv.praise(deep, now=_ts(16, 30)))
+                    self.assertIsNone(iv.praise(deep, now=_ts(16, 31)))
+
+                    for idx in range(PRAISE_DAILY_CAP):
+                        blk = {"start_ts": _ts(17, 0) + idx * 3600, "end_ts": _ts(17, 30) + idx * 3600}
+                        iv.praise(blk, now=blk["end_ts"])
+                    day = datetime.fromtimestamp(_ts(16, 30)).strftime("%Y-%m-%d")
+                    self.assertEqual(store.kv_get(f"praise:{day}"), PRAISE_DAILY_CAP)
+                finally:
+                    store.close()
+
+    def test_app_maybe_judge_fast_track_with_vlm_enabled(self):
+        from focuspet.analyze.rules import RuleSet
+        from focuspet.main import App
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            rules_p = t / "rules.yaml"
+            rules_p.write_text(
+                """
+version: 1
+rules:
+  - id: r_game
+    when: {proc: [Game.exe]}
+    then: {category: entertainment, weight: 0.9, activity: 玩游戏}
+""",
+                encoding="utf-8",
+            )
+            cfg = copy.deepcopy(config.DEFAULTS)
+            cfg["analyze"]["mode"] = "local"
+            cfg["analyze"]["endpoint"] = "http://127.0.0.1:11434/v1"
+            cfg["analyze"]["model"] = "qwen2-vl"
+
+            with (
+                patch.object(config, "DB_PATH", t / "app.db"),
+                patch.object(config, "PENDING_JSONL", t / "pending.jsonl"),
+                patch.object(config, "RULES_PATH", rules_p),
+            ):
+                app = App(cfg, ui=True)
+                events = []
+
+                class _FakeBridge:
+                    def push(self, lvl, txt):
+                        events.append((lvl, txt))
+
+                app.bridge = _FakeBridge()
+                try:
+                    self.assertEqual(app.scheduler.batch_sec, 900)
+                    t_start = _ts(18, 0)
+                    app.store.set_goal("写文档", ts=t_start - 60, kind="work")
+
+                    # block 表为空，只插入 4 分钟娱乐采样
+                    for s in range(0, 245, 5):
+                        app.store.insert_sample(t_start + s, "Game.exe", "Game", None, None)
+
+                    app._maybe_judge(now=t_start + 240)
+                    self.assertEqual(len(events), 1)
+                    self.assertEqual(events[0][0], 1)
+
+                    # 继续娱乐 2 分钟，应从 L1 升到 L2
+                    for s in range(245, 365, 5):
+                        app.store.insert_sample(t_start + s, "Game.exe", "Game", None, None)
+                    app._maybe_judge(now=t_start + 365)
+                    self.assertEqual(len(events), 2)
+                    self.assertEqual(events[1][0], 2)
+                finally:
+                    app.store.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

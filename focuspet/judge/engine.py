@@ -49,6 +49,10 @@ class Judge:
         if not goal:
             return QUIET
 
+        # 1.5) 小休门控：用户主动点了「休息一下」，到期前绝不打扰
+        if self.rest_remaining(now) > 0:
+            return Verdict(0, "resting")
+
         # 2) 豁免名单：会议、白名单、临时豁免
         if self._exempt(block, now):
             return Verdict(0, "exempt")
@@ -83,18 +87,18 @@ class Judge:
             state = {"day": today}
 
         idle_gap = now - int(state.get("last", 0))
+        cap = int(self.j.get("l3_daily_cap", 5))
         if idle_gap >= cooldown or idle_gap > 300:
             # 新的一段离题（冷却已过，或中间断过 5 分钟以上——别让重启继承上一次的怒气）
-            state["first_ts"] = now
-            state["last_level"] = 0
             level = 1
         else:
             level = self._level(block, now, state)       # 同一段，最多升一级
+            if level >= 3 and int(state.get("l3_today", 0)) >= cap:
+                level = 2
             if level <= int(state.get("last_level", 1)):
                 return Verdict(0, "cooldown")
 
-        # 7) 日上限
-        cap = int(self.j.get("l3_daily_cap", 5))
+        # 7) 日上限兜底
         if level >= 3 and int(state.get("l3_today", 0)) >= cap:
             level = 2
         if level <= 0:
@@ -102,6 +106,24 @@ class Judge:
 
         return Verdict(level, f"{cat} 持续 {dur_min:.0f} 分钟",
                        rule_id=cat, block_id=block.get("id"))
+
+    # ---------------------------------------------------------------- 小休
+    def rest_remaining(self, now: int | None = None) -> int:
+        """返回小休还剩多少秒；0 表示未在小休中。"""
+        now_ts = int(now or time.time())
+        until = int(self.store.kv_get("rest_until", 0) or 0)
+        return max(0, until - now_ts)
+
+    def start_rest(self, minutes: float | None = None, now: int | None = None) -> int:
+        """进入小休：minutes 默认取 judge.rest_minutes，返回截止时间戳。"""
+        now_ts = int(now or time.time())
+        mins = float(self.j.get("rest_minutes", 10) if minutes is None else minutes)
+        until = now_ts + max(60, int(mins * 60))
+        self.store.kv_set("rest_until", until)
+        return until
+
+    def end_rest(self) -> None:
+        self.store.kv_set("rest_until", 0)
 
     # ---------------------------------------------------------------- 细节
     def _exempt(self, block, now: int) -> bool:
@@ -136,8 +158,13 @@ class Judge:
         if state.get("day") != today:
             state = {"day": today}
         state["last"] = now
-        state.setdefault("first_ts", now)
-        state["last_level"] = max(int(state.get("last_level", 0)), verdict.level)
+        if verdict.level == 1:
+            # 新的一段离题开始：重置起点与等级，避免继承当天前一次离题的进度
+            state["first_ts"] = now
+            state["last_level"] = 1
+        else:
+            state.setdefault("first_ts", now)
+            state["last_level"] = max(int(state.get("last_level", 0)), verdict.level)
         if verdict.level >= 3:
             state["l3_today"] = int(state.get("l3_today", 0)) + 1
         self.store.kv_set(key, state)

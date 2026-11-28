@@ -33,18 +33,19 @@ SYSTEM_PROMPT = """你是一个屏幕行为分析助手。你的任务是根据�
 
 规则：
 1. 只描述你在截图和窗口记录里真正看到的内容，不要推测截图中不存在的细节。
-2. 每一条结论都必须给出 evidence（证据），写清是截图的哪个部分或哪条窗口记录支撑了这个判断。
-3. 如果证据不足，category 填 "unknown"，confidence 填 0.3 以下，不要猜。
-4. 时间用 HH:MM 格式，必须落在给定的时间窗内，且 start 小于 end。
-5. 一个时间窗内通常有 1~4 段，段与段之间应连续覆盖整个窗口，除非有明显空闲。
+2. 每张截图前均附有一行 `[图 N | HH:MM | 进程 | 窗口标题]` 锚点，请结合锚点时刻与画面判断，不要把不同窗口的截图张冠李戴。
+3. 每一条结论都必须给出 evidence（证据），写清是截图的哪个部分或哪条窗口记录支撑了这个判断。
+4. 如果证据不足，category 填 "unknown"，confidence 填 0.3 以下，不要猜。
+5. 时间用 HH:MM 格式，必须落在给定的时间窗内，且 start 小于 end。
+6. 一个时间窗内通常有 1~4 段，段与段之间应连续覆盖整个窗口，除非有明显空闲。
    窗口记录有多少条都不要逐条输出——同一件事请合并成一段。输出上限 4 段，
    evidence 不超过 30 字，否则 JSON 会被长度限制截断。
-6. category 只能从以下取值中选择：
+7. category 只能从以下取值中选择：
    deep_work / shallow_work / learning / entertainment / aimless / life / system / unknown
-7. on_task 表示这段活动是否服务于用户声明的目标；目标无关时填 null。
-8. activity 用不超过 20 个字的中文短语，描述"在做什么"，不要写评价。
-9. 只输出 JSON，不要输出任何解释文字或 Markdown 代码块标记。
-10. 游戏（包括视觉小说 / galgame / 文字冒险）一律归 entertainment。画面里只有
+8. on_task 表示这段活动是否服务于用户声明的目标；目标无关时填 null。
+9. activity 用不超过 20 个字的中文短语，描述"在做什么"，不要写评价。
+10. 只输出 JSON，不要输出任何解释文字或 Markdown 代码块标记。
+11. 游戏（包括视觉小说 / galgame / 文字冒险）一律归 entertainment。画面里只有
     角色立绘和对话框时，先看窗口标题是不是游戏名，不要判成「观看动漫」，也不要
     因为「在阅读文字」判成浅层工作。
 
@@ -127,12 +128,27 @@ def build_messages(cfg: dict, batch: dict) -> dict:
     )
 
     content = [{"type": "text", "text": text}]
-    for rel in batch.get("frames", []):
+    img_idx = 0
+    for frame in batch.get("frames", []):
+        if isinstance(frame, dict):
+            rel = frame.get("path") or ""
+            ts_val = int(frame.get("ts") or batch["start_ts"])
+            proc_val = frame.get("proc") or "未知进程"
+            title_val = (frame.get("title") or "")[:60]
+            anchor = f"[图 {img_idx + 1} | {_hm(ts_val)} | {proc_val} | {title_val}]"
+        else:
+            rel = str(frame)
+            anchor = ""
+        if not rel:
+            continue
         path = config.DATA / rel
         try:
             raw = path.read_bytes()
         except OSError:
             continue
+        img_idx += 1
+        if anchor:
+            content.append({"type": "text", "text": anchor})
         b64 = base64.b64encode(raw).decode("ascii")
         content.append({"type": "image_url",
                         "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
@@ -287,7 +303,11 @@ def match_goal(cfg: dict, day: str, goal_text: str,
         end = datetime.fromtimestamp(int(b["end_ts"])).strftime("%H:%M")
         cat = b.get("category", "")
         act = (b.get("activity") or "")[:24]
-        lines.append(f"{start}-{end}  {cat}：{act}")
+        win_hint = (b.get("win_hint") or "").strip()
+        if win_hint:
+            lines.append(f"{start}-{end}  {cat}：{act}  [{win_hint[:60]}]")
+        else:
+            lines.append(f"{start}-{end}  {cat}：{act}")
     if not lines:
         return None, "没有时间块"
     user = (f"【今日目标】\n{goal_text}\n\n【时间块】\n" + "\n".join(lines)

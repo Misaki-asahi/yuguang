@@ -122,6 +122,7 @@ class Scheduler:
                 procs = [r["proc"] for r in samples
                          if s["start_ts"] <= int(r["ts"]) < s["end_ts"] and r["proc"]]
                 if procs and self.rules.is_volatile(max(set(procs), key=procs.count)):
+                    s["_volatile"] = True
                     targets.append(s)
             if targets:
                 for t in targets:
@@ -135,7 +136,8 @@ class Scheduler:
                     if spend + est <= budget:
                         out, err = vlm.analyze(self.cfg, batch)
                         if out:
-                            segs = self._fill_holes(segs, out)
+                            trust_vol = bool(self.cfg["analyze"].get("trust_vlm_volatile", False))
+                            segs = self._fill_holes(segs, out, trust_vlm_volatile=trust_vol)
                             try:
                                 self._record_unknowns(out, samples)
                             except Exception:
@@ -310,6 +312,8 @@ class Scheduler:
         if not blocks:
             return 0
         # 一次只发十几块：免费模型的 max_tokens=1024，块多了 JSON 会被截断
+        for b in blocks:
+            b["win_hint"] = self._win_hint(int(b["start_ts"]), int(b["end_ts"]))
         chunk = max(4, int(self.cfg["analyze"].get("goal_chunk", 12)))
         n = 0
         for i in range(0, len(blocks), chunk):
@@ -324,9 +328,26 @@ class Scheduler:
             log.info("目标匹配：更新 %d 个时间块的 on_task", n)
         return n
 
+    def _win_hint(self, start_ts: int, end_ts: int) -> str:
+        """提取该块内出现最多的前 2 个窗口标题，帮纯文本目标匹配识别项目上下文。"""
+        import collections
+        rows = self.store.samples(start_ts, end_ts)
+        counter: collections.Counter[tuple[str, str]] = collections.Counter()
+        for r in rows:
+            if r["idle"] or r["sensitive"]:
+                continue
+            proc = (r["proc"] or "").strip()
+            if not proc:
+                continue
+            title = (r["title"] or "").strip()[:28]
+            counter[(proc, title)] += 1
+        parts = [f"{p}:{t}" if t else p for (p, t), _ in counter.most_common(2)]
+        return " / ".join(parts)[:60]
+
     # ---------------------------------------------------------------- 段级合并
     @staticmethod
-    def _fill_holes(segs: list[dict], out: list[dict]) -> list[dict]:
+    def _fill_holes(segs: list[dict], out: list[dict],
+                    trust_vlm_volatile: bool = False) -> list[dict]:
         """把模型结论填进「标了 _target 的段」覆盖的时间里，其余规则段原样保留。
 
         目标段可能是 unknown（规则认不出），也可能是内容不固定的应用（规则只能当先验）。
@@ -350,9 +371,11 @@ class Scheduler:
                 me = min(m["end_ts"], s["end_ts"])
                 if ms >= me:
                     continue
-                # 模型看不清画面时爱填「生活/系统」，不能让它把工作段降级掉；
-                # 但它的 activity 往往比规则的通用文案具体，这一段只借用描述、保留类别。
-                if s["category"] in ("deep_work", "shallow_work", "learning") \
+                # 默认保护：免费模型看不清画面时爱填「生活/系统」，不让它把工作段降级掉；
+                # 当配置了 trust_vlm_volatile=True 且段属于 volatile 时，放开类别改判。
+                allow_downgrade = trust_vlm_volatile and bool(s.get("_volatile"))
+                if not allow_downgrade \
+                        and s["category"] in ("deep_work", "shallow_work", "learning") \
                         and m["category"] in ("life", "system"):
                     act = (m.get("activity") or "").strip()
                     if act and act not in ("无操作", "无可见活动"):
@@ -430,29 +453,34 @@ class Scheduler:
 
             if cur and cur["category"] == cat:
                 cur["end_ts"] = ts
-                cur["confidence"] = min(cur["confidence"], conf)
+                cur["_conf_sum"] += conf
+                cur["_conf_n"] += 1
                 continue
             cur = self._close(segs, cur, ts)
             cur = {"start_ts": ts, "end_ts": ts, "category": cat,
                    "activity": act, "on_task": self._on_task(cat, ts),
-                   "confidence": conf, "shot_ref": r["shot"],
-                   "evidence": evidence}
+                   "confidence": conf, "_conf_sum": conf, "_conf_n": 1,
+                   "shot_ref": r["shot"], "evidence": evidence}
             if r["shot"]:
                 cur["shot_ref"] = r["shot"]
 
         if cur:
             cur["end_ts"] = max(cur["end_ts"], int(samples[-1]["ts"]))
+            cur["confidence"] = round(cur.pop("_conf_sum") / max(1, cur.pop("_conf_n")), 4)
             segs.append(cur)
-        # 只有一条采样的段长度为零，按一个采样周期补齐，否则会被后续合并整段丢掉
+        # 只有一条采样的段长度为零，按实际采样间隔补齐，避免高频切窗虚增时长
+        poll = max(1, int(self.store.kv_get("poll_sec")
+                          or self.cfg["capture"].get("window_poll_sec", 5)))
         for s in segs:
             if s["end_ts"] <= s["start_ts"]:
-                s["end_ts"] = s["start_ts"] + 60
+                s["end_ts"] = s["start_ts"] + poll
         return segs
 
     @staticmethod
     def _close(segs: list, cur: dict | None, ts: int):
         if cur:
             cur["end_ts"] = max(cur["end_ts"], ts)
+            cur["confidence"] = round(cur.pop("_conf_sum") / max(1, cur.pop("_conf_n")), 4)
             segs.append(cur)
         return None
 
@@ -460,10 +488,18 @@ class Scheduler:
                      focus: list[dict] | None = None) -> dict | None:
         timeline = [(int(r["ts"]), r["proc"], r["title"]) for r in samples]
         shots = [r for r in samples if r["shot"]]
-        frames: list[str] = []
+        frames: list[dict] = []
         if shots:
             step = max(1, len(shots) // MAX_FRAMES)
-            frames = [shots[i]["shot"] for i in range(0, len(shots), step)][:MAX_FRAMES]
+            frames = [
+                {
+                    "path": shots[i]["shot"],
+                    "ts": int(shots[i]["ts"]),
+                    "proc": shots[i]["proc"] or "",
+                    "title": (shots[i]["title"] or "")[:60],
+                }
+                for i in range(0, len(shots), step)
+            ][:MAX_FRAMES]
 
         # 用窗口末尾取目标：本批中途才声明目标时，也要让模型看到它
         goal = self.store.active_goal(we)
@@ -495,6 +531,28 @@ class Scheduler:
             return ""
         last = rows[-1]
         return f"上一批结论：{last['activity']}（{aggregate.label(last['category'])}）"
+
+    # ---------------------------------------------------------------- 快轨滑窗
+    def live_tail_block(self, now: int | None = None,
+                        lookback_sec: int = 1800) -> dict | None:
+        """快轨提醒用：只读最近窗口的 sample 做纯本地规则聚合，不等 VLM 批次。"""
+        now = int(now or time.time())
+        since = now - max(60, int(lookback_sec))
+        samples = self.store.samples(since, now + 1)
+        if not samples:
+            return None
+        segs = self._rules_segments(samples)
+        if not segs:
+            return None
+        merged = aggregate.merge_segments(segs, gap=180, min_len=60)
+        if not merged:
+            return None
+        last = dict(merged[-1])
+        procs = [r["proc"] for r in samples
+                 if int(last["start_ts"]) <= int(r["ts"]) <= int(last["end_ts"])
+                 and r["proc"]]
+        last["proc"] = max(set(procs), key=procs.count) if procs else ""
+        return last
 
     # ---------------------------------------------------------------- 聚合
     def rebuild(self, day: str) -> list[dict]:
@@ -531,6 +589,8 @@ class Scheduler:
             if b["category"] in ("gap", "unknown"):
                 continue
             scores: dict[str, float] = {}
+            dur_by_cat: dict[str, int] = {}
+            conf_dur_by_cat: dict[str, float] = {}
             acts: dict[str, collections.Counter] = {}
             for a in rows:
                 if int(a["end_ts"]) <= int(b["start_ts"]) or int(a["start_ts"]) >= int(b["end_ts"]):
@@ -542,7 +602,10 @@ class Scheduler:
                 cat = a["category"]
                 if cat in ("gap", "unknown"):
                     continue        # 未识别不参与投票，不能把已判出的段投回未知
-                scores[cat] = scores.get(cat, 0.0) + ov * float(a["confidence"] or 0.3)
+                conf = float(a["confidence"] or 0.3)
+                scores[cat] = scores.get(cat, 0.0) + ov * conf
+                dur_by_cat[cat] = dur_by_cat.get(cat, 0) + ov
+                conf_dur_by_cat[cat] = conf_dur_by_cat.get(cat, 0.0) + ov * conf
                 acts.setdefault(cat, collections.Counter())[a["activity"] or ""] += ov
             if not scores:
                 continue
@@ -550,6 +613,7 @@ class Scheduler:
             if top == b["category"] or top_score <= scores.get(b["category"], 0.0) * 1.25:
                 continue
             b["category"] = top
+            b["confidence"] = round(conf_dur_by_cat[top] / max(1, dur_by_cat[top]), 4)
             if acts.get(top):
                 b["activity"] = acts[top].most_common(1)[0][0]
 

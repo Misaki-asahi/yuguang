@@ -28,10 +28,14 @@ class FixDialog(QDialog):
         self._blocks: list[dict] = []
 
         root = QVBoxLayout(self)
-        tip = QLabel("只列今天的「未识别」和低置信度（<0.6）的段。改完点保存；"
-                     "勾了「加规则」的会写进 config/rules.yaml，下次同类窗口自动认对。")
+        tip = QLabel("默认列今天的「未识别」和低置信度（<0.6）段，可勾选显示全部段。改完点保存；"
+                     "勾了「加规则」会写进 config/rules.yaml，「同步写入金标集」会沉淀到 golden.json。")
         tip.setWordWrap(True)
         root.addWidget(tip)
+
+        self.chk_show_all = QCheckBox("显示今日全部时间段（含高置信度）")
+        self.chk_show_all.toggled.connect(self._load)
+        root.addWidget(self.chk_show_all)
 
         self.table = QTableWidget(0, 6)
         self.table.setHorizontalHeaderLabels(["时间", "进程", "窗口标题", "现在", "改成", "加规则"])
@@ -46,6 +50,9 @@ class FixDialog(QDialog):
         root.addWidget(self.lbl)
 
         row = QHBoxLayout()
+        self.chk_golden = QCheckBox("同步写入金标集")
+        self.chk_golden.setChecked(True)
+        row.addWidget(self.chk_golden)
         row.addStretch()
         btn_close = QPushButton("关闭")
         btn_close.clicked.connect(self.accept)
@@ -61,9 +68,10 @@ class FixDialog(QDialog):
     def _load(self) -> None:
         day = day_of(time.time())
         blocks = [dict(b) for b in self.app.store.blocks(day)]
+        show_all = bool(getattr(self, "chk_show_all", None) and self.chk_show_all.isChecked())
         rows = [b for b in blocks
                 if b["category"] != "gap"
-                and (b["category"] == "unknown" or float(b["confidence"] or 0) < 0.6)]
+                and (show_all or b["category"] == "unknown" or float(b["confidence"] or 0) < 0.6)]
         self._blocks = rows[:80]
         self.table.setRowCount(len(self._blocks))
         for i, b in enumerate(self._blocks):
@@ -98,7 +106,8 @@ class FixDialog(QDialog):
                 continue
             try:
                 corr.apply(b["id"], new_cat,
-                           make_rule=bool(chk and chk.isChecked()), ruleset=rules)
+                           make_rule=bool(chk and chk.isChecked()), ruleset=rules,
+                           save_golden=bool(self.chk_golden.isChecked()))
                 changed += 1
             except Exception as exc:
                 QMessageBox.warning(self, "保存失败", str(exc))

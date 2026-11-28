@@ -26,6 +26,8 @@ DB_PATH = DATA / "focuspet.db"
 DEMO_DB = DATA / "demo.db"          # 演示数据单独一个库，绝不碰真实数据
 HEARTBEAT = DATA / "heartbeat.txt"
 PENDING_JSONL = DATA / "pending.jsonl"
+GOLDEN_PATH = DATA / "golden.json"
+GOLDEN_BASELINE = DATA / "golden_baseline.json"
 
 DEFAULTS = {
     "app": {
@@ -41,6 +43,8 @@ DEFAULTS = {
         "crop_to_window": True,    # 只截前台窗口：同样 1280 像素，字清楚得多
         "shot_on_window_settle": True,   # 切窗口停住 5 秒补一张，免得图和进程对不上
         "shot_settle_gap_sec": 120,      # 补拍最小间隔
+        "volatile_settle_gap_sec": 60,   # volatile/unknown 窗口切窗补拍最短间隔
+        "shot_fullscreen": False,        # 默认跳过全屏防 DRM 黑屏，开启后由 is_black 兜底
         "jpeg_quality": 70,
         "screens": [1],
     },
@@ -53,6 +57,7 @@ DEFAULTS = {
         "min_confidence": 0.6,
         "daily_budget_cny": 2.0,
         "max_tokens": 1024,         # 智谱 GLM-4V 系列上限就是 1024，写大了会被 400
+        "trust_vlm_volatile": False, # 默认保护免费模型不把工作降级成 life/system；换强模型可开启
         "auto_review": True,        # 出日报前自动做一次模型复核/匹配
         "review_limit": 12,         # 低置信度复核每次最多几段
         "rule_check_samples": 2,    # 规则巡检每次抽几段
@@ -90,6 +95,11 @@ DEFAULTS = {
         "pet_speed": 60,          # 踱步速度（像素/秒）
         "theme": "light",
         "autostart": True,
+        "goal_presets": [
+            {"label": "开发写代码", "text": "开发写代码", "kind": "work"},
+            {"label": "学习查资料", "text": "学习查资料", "kind": "study"},
+            {"label": "自由放松", "text": "自由放松", "kind": "leisure"},
+        ],
     },
     "report": {
         "time": "22:00",
@@ -98,6 +108,7 @@ DEFAULTS = {
         "monthly_time": "21:00",   # 每月最后一天这个点出月报
         "open_browser": True,
         "browser": "",             # 留空则自动找 Edge / Chrome / Firefox
+        "label_port": 18923,       # 本地每日账单标注服务端口（只监听 127.0.0.1）
     },
 }
 
