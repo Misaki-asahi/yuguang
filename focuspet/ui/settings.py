@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox,
 
 from .. import config, maintenance
 from ..analyze import vlm
+from .theme import APP_STYLE
 
 PRIVACY = [("masked", "脱敏上云（裁掉任务栏后发给「你配置的」模型）"),
            ("local", "全本地（只发给本机 Ollama，不出本机）"),
@@ -36,10 +37,12 @@ class SettingsDialog(QDialog):
     def __init__(self, cfg: dict, parent=None):
         super().__init__(parent)
         self.cfg = cfg
-        self.setWindowTitle("余光 · 设置")
-        self.setMinimumWidth(520)
+        self.setWindowTitle("余光 · 偏好设置")
+        self.setStyleSheet(APP_STYLE)
+        self.setMinimumWidth(540)
 
-        form = QFormLayout()
+        privacy_box = QGroupBox("隐私与分析模型")
+        form = QFormLayout(privacy_box)
         form.setSpacing(10)
 
         self.privacy = QComboBox()
@@ -51,7 +54,7 @@ class SettingsDialog(QDialog):
 
         self.lbl_net = QLabel(_network_state(cfg, self.privacy.currentData()))
         self.lbl_net.setWordWrap(True)
-        self.lbl_net.setStyleSheet("color:#8A94A3;font-size:11.5px")
+        self.lbl_net.setObjectName("hint")
         self.privacy.currentIndexChanged.connect(self._refresh_net_hint)
         form.addRow("", self.lbl_net)
 
@@ -73,24 +76,28 @@ class SettingsDialog(QDialog):
             int(cfg["analyze"].get("batch_minutes", 15)))))
         form.addRow("分析批次", self.batch)
 
-        self.off_task = QSpinBox()
-        self.off_task.setRange(1, 30)
-        self.off_task.setSuffix(" 分钟")
-        self.off_task.setValue(int(cfg["judge"].get("off_task_minutes", 3)))
-        form.addRow("离题判定阈值", self.off_task)
-
-        self.cooldown = QSpinBox()
-        self.cooldown.setRange(5, 120)
-        self.cooldown.setSuffix(" 分钟")
-        self.cooldown.setValue(int(cfg["judge"].get("cooldown_minutes", 10)))
-        form.addRow("提醒冷却", self.cooldown)
-
         self.budget = QDoubleSpinBox()
         self.budget.setRange(0.0, 50.0)
         self.budget.setSingleStep(0.5)
         self.budget.setPrefix("¥ ")
         self.budget.setValue(float(cfg["analyze"].get("daily_budget_cny", 2.0)))
         form.addRow("每日预算", self.budget)
+
+        judge_box = QGroupBox("离题判定")
+        jform = QFormLayout(judge_box)
+        jform.setSpacing(10)
+
+        self.off_task = QSpinBox()
+        self.off_task.setRange(1, 30)
+        self.off_task.setSuffix(" 分钟")
+        self.off_task.setValue(int(cfg["judge"].get("off_task_minutes", 3)))
+        jform.addRow("离题判定阈值", self.off_task)
+
+        self.cooldown = QSpinBox()
+        self.cooldown.setRange(5, 120)
+        self.cooldown.setSuffix(" 分钟")
+        self.cooldown.setValue(int(cfg["judge"].get("cooldown_minutes", 10)))
+        jform.addRow("提醒冷却", self.cooldown)
 
 
         # ---------------------------------------------------------- 数据与缓存
@@ -126,16 +133,21 @@ class SettingsDialog(QDialog):
         dform.addRow(row)
 
         hint = QLabel("改完点「保存」生效；配置文件在 focuspet/config.yaml。")
-        hint.setStyleSheet("color:#8A94A3;font-size:12px")
+        hint.setObjectName("hint")
 
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        buttons.button(QDialogButtonBox.Ok).setText("保存")
+        ok_btn = buttons.button(QDialogButtonBox.Ok)
+        ok_btn.setText("保存")
+        ok_btn.setObjectName("primary")
         buttons.button(QDialogButtonBox.Cancel).setText("取消")
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
 
         box = QVBoxLayout(self)
-        box.addLayout(form)
+        box.setContentsMargins(18, 16, 18, 16)
+        box.setSpacing(12)
+        box.addWidget(privacy_box)
+        box.addWidget(judge_box)
         box.addWidget(data_box)
         box.addWidget(hint)
         box.addWidget(buttons)

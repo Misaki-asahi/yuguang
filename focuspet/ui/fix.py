@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QHBoxLayout,
 from ..analyze.aggregate import CATEGORIES, label
 from ..capture.store import day_of
 from ..judge.learn import Corrections
+from .theme import APP_STYLE
 
 COL_CATS = [c for c in CATEGORIES if c != "gap"]
 
@@ -23,13 +24,17 @@ class FixDialog(QDialog):
     def __init__(self, app, parent=None):
         super().__init__(parent)
         self.app = app
-        self.setWindowTitle("纠错 · 把判错的段改对")
-        self.resize(860, 540)
+        self.setWindowTitle("余光 · 纠错与金标沉淀")
+        self.setStyleSheet(APP_STYLE)
+        self.resize(900, 560)
         self._blocks: list[dict] = []
 
         root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 16)
+        root.setSpacing(10)
         tip = QLabel("默认列今天的「未识别」和低置信度（<0.6）段，可勾选显示全部段。改完点保存；"
                      "勾了「加规则」会写进 config/rules.yaml，「同步写入金标集」会沉淀到 golden.json。")
+        tip.setObjectName("hint")
         tip.setWordWrap(True)
         root.addWidget(tip)
 
@@ -39,14 +44,19 @@ class FixDialog(QDialog):
 
         self.table = QTableWidget(0, 6)
         self.table.setHorizontalHeaderLabels(["时间", "进程", "窗口标题", "现在", "改成", "加规则"])
-        self.table.setColumnWidth(0, 100)
+        self.table.setAlternatingRowColors(True)
+        self.table.setShowGrid(False)
+        self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(36)
+        self.table.setColumnWidth(0, 108)
         self.table.setColumnWidth(1, 150)
-        self.table.setColumnWidth(2, 320)
-        self.table.setColumnWidth(3, 90)
-        self.table.setColumnWidth(4, 110)
+        self.table.setColumnWidth(2, 340)
+        self.table.setColumnWidth(3, 92)
+        self.table.setColumnWidth(4, 114)
         root.addWidget(self.table)
 
         self.lbl = QLabel("")
+        self.lbl.setObjectName("hint")
         root.addWidget(self.lbl)
 
         row = QHBoxLayout()
@@ -56,7 +66,8 @@ class FixDialog(QDialog):
         row.addStretch()
         btn_close = QPushButton("关闭")
         btn_close.clicked.connect(self.accept)
-        self.btn_save = QPushButton("保存")
+        self.btn_save = QPushButton("保存修改")
+        self.btn_save.setObjectName("primary")
         self.btn_save.clicked.connect(self._save)
         row.addWidget(btn_close)
         row.addWidget(self.btn_save)

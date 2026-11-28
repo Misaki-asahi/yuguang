@@ -21,6 +21,7 @@ class TestUISmoke(unittest.TestCase):
             from PySide6.QtWidgets import QApplication
             from focuspet.ui.fix import FixDialog
             from focuspet.ui.panel import ControlPanel
+            from focuspet.ui.settings import SettingsDialog
         except Exception as exc:  # pragma: no cover
             self.skipTest(f"PySide6 不可用: {exc}")
 
@@ -73,11 +74,12 @@ class TestUISmoke(unittest.TestCase):
                     self.assertIsNotNone(goal)
                     self.assertEqual(goal["text"], cfg["ui"]["goal_presets"][0]["text"])
 
-                    # 切换小休并再次取消
+                    # 切换小休并再次取消，验证文案完整无省略
                     panel.btn_rest.click()
                     qt_app.processEvents()
                     self.assertGreater(fake_app.judge.rest_remaining(), 0)
                     self.assertIn("小休中", panel.lbl_state.text())
+                    self.assertIn("结束小休", panel.btn_rest.text())
                     panel.btn_rest.click()
                     qt_app.processEvents()
                     self.assertEqual(fake_app.judge.rest_remaining(), 0)
@@ -89,6 +91,11 @@ class TestUISmoke(unittest.TestCase):
                     qt_app.processEvents()
                     self.assertEqual(dlg.table.rowCount(), 2)
                     dlg.close()
+
+                    # SettingsDialog 构造与关闭
+                    sdlg = SettingsDialog(cfg)
+                    self.assertGreaterEqual(sdlg.privacy.count(), 3)
+                    sdlg.close()
                     panel.close()
                 finally:
                     store.close()

@@ -219,9 +219,11 @@ def _categories(data: dict) -> str:
     out = []
     for cat, minutes in rows:
         width = minutes / peak * 100
+        clr = aggregate.color(cat)
         out.append(
-            f'<div class="cat"><span class="name">{aggregate.label(cat)}</span>'
-            f'<span class="track"><i style="width:{width:.1f}%;background:{aggregate.color(cat)}"></i></span>'
+            f'<div class="cat"><span class="name"><i class="dot" style="background:{clr}"></i>'
+            f'{aggregate.label(cat)}</span>'
+            f'<span class="track"><i style="width:{width:.1f}%;background:{clr}"></i></span>'
             f'<span class="val">{aggregate.fmt_duration(minutes)}</span></div>')
     return "\n".join(out)
 
@@ -229,6 +231,7 @@ def _categories(data: dict) -> str:
 def _table(data: dict, kind: str) -> str:
     rows = []
     today = date.today()
+    reports_dir = Path(config.REPORTS)
     for x in data["days"]:
         m = x["metrics"]
         d = x["date"]
@@ -237,8 +240,14 @@ def _table(data: dict, kind: str) -> str:
             continue
         if kind == "monthly" and not x["has"]:
             continue
+        day_str = d.isoformat()
+        day_cell = (
+            f'<a class="day-link" href="{day_str}.html">{label}</a>'
+            if (reports_dir / f"{day_str}.html").exists()
+            else label
+        )
         rows.append(
-            f'<tr><td>{label}</td><td>{aggregate.fmt_duration(m["focus_minutes"])}</td>'
+            f'<tr><td>{day_cell}</td><td>{aggregate.fmt_duration(m["focus_minutes"])}</td>'
             f'<td>{aggregate.fmt_duration(m["consumption_minutes"])}</td>'
             f'<td>{m["switches"]}</td><td>{m["effective_ratio"] * 100:.0f}%</td></tr>')
     if not rows:
