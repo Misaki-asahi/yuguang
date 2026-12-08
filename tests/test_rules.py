@@ -85,10 +85,21 @@ rules:
 
         self.assertEqual(rs.classify("Code.exe", "scheduler.py").category, "deep_work")
         self.assertEqual(rs.classify("Antigravity.exe", "focuspet").category, "deep_work")
+        self.assertEqual(rs.classify("Qoder CN.exe", "Qoder CN").category, "deep_work")
         self.assertEqual(rs.classify("Foo-Win64-Shipping.exe", "").category, "entertainment")
         self.assertEqual(rs.classify("RandomGame.exe", "", parent="steam.exe").category, "entertainment")
         self.assertEqual(rs.classify("Client-Win64-Shipping.exe", "鸣潮").category, "entertainment")
+        self.assertEqual(rs.classify("wps.exe", "[只读]参赛帖草稿.docx - WPS Office").category, "shallow_work")
+        self.assertEqual(rs.classify("wps.exe", "请假条-模板.docx - WPS Office").category, "shallow_work")
+        self.assertEqual(rs.classify("wps.exe", "周报.docx - WPS Office").category, "deep_work")
+        self.assertEqual(rs.classify("Weixin.exe", "微信").category, "life")
+        self.assertEqual(rs.classify("WeChatAppEx.exe", "").category, "life")
+        self.assertEqual(rs.classify("WXWork.exe", "企业微信").category, "shallow_work")
+        self.assertEqual(rs.classify("WorkBuddy.exe", "WorkBuddy").category, "shallow_work")
+        self.assertEqual(rs.classify("msedge.exe", "阿里云登录页 - Microsoft Edge").category, "shallow_work")
+        self.assertEqual(rs.classify("msedge.exe", "天池新建帖子-天池技术圈 - Microsoft Edge").category, "shallow_work")
         self.assertTrue(rs.is_volatile("Gemini.exe"))
+        self.assertTrue(rs.is_volatile("Qoder CN.exe"))
 
 
 if __name__ == "__main__":

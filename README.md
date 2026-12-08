@@ -115,6 +115,7 @@ python -m focuspet --weekly            # 生成并打开本周周报
 python -m focuspet --monthly           # 生成并打开本月月报
 python -m focuspet --export-golden 100 # 抽样导出 100 条金标草稿
 python -m focuspet --eval-golden       # 离线评测金标集（加 --with-vlm 测视觉模型）
+# 注：在日报或纠错弹窗保存金标时，对应截图会自动归档至 focuspet/data/golden_shots/（不随保留策略清理），保障长期可复测 --eval-golden --with-vlm
 python -m focuspet --duration 60       # 跑 60 秒自检后退出
 python -m unittest discover -s tests -v # 运行单元测试
 ```

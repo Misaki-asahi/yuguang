@@ -20,6 +20,8 @@ volatile:
   - Antigravity.exe
   - Code.exe
   - "Comfy Desktop.exe"
+  - "Qoder CN.exe"
+  - Qoder.exe
 
 rules:
   # ---------------------------------------------------------------- 开发
@@ -64,8 +66,8 @@ rules:
     then: {category: learning, weight: 0.8, activity: 在问 AI}
 
   - id: ai_antigravity
-    note: Antigravity（AI IDE），地位等同编辑器
-    when: {proc: [Antigravity.exe]}
+    note: Antigravity / Qoder 等 AI IDE，地位等同编辑器
+    when: {proc: [Antigravity.exe, "Qoder CN.exe", Qoder.exe]}
     then: {category: deep_work, weight: 0.85, activity: 在 AI IDE 里干活}
 
   - id: desktop_toy
@@ -99,6 +101,13 @@ rules:
     then: {category: entertainment, weight: 0.9, activity: 在玩《爱上火车》}
 
   # ---------------------------------------------------------------- 办公
+  - id: office_readonly_admin
+    note: 文档软件以只读方式浏览或处理请假/报销等行政事务，属于浅层工作
+    when:
+      proc: [WINWORD.EXE, EXCEL.EXE, POWERPNT.EXE, WPS.exe, et.exe, wpp.exe]
+      title_contains: ["[只读]", "(只读)", "（只读）", 请假条, 请假单, 报销单, 申请表, 审批表]
+    then: {category: shallow_work, weight: 0.92, activity: 在查看或处理事务文档}
+
   - id: office_doc
     note: 文档、表格、演示，写作类深度工作
     when: {proc: [WINWORD.EXE, EXCEL.EXE, POWERPNT.EXE, WPS.exe, et.exe, wpp.exe]}
@@ -125,9 +134,14 @@ rules:
     then: {category: shallow_work, weight: 0.85, exempt: true, activity: 在开会}
 
   - id: im_chat
-    note: 聊天客户端按浅层工作算，权重压得低，误判了也翻不了天
-    when: {proc: [WeChat.exe, Weixin.exe, QQ.exe, "WeChatAppEx.exe", WXWork.exe, "企业微信.exe"]}
-    then: {category: shallow_work, weight: 0.6, activity: 在处理消息}
+    note: 企业通讯客户端按浅层工作算
+    when: {proc: [WXWork.exe, "企业微信.exe"]}
+    then: {category: shallow_work, weight: 0.65, activity: 在处理工作消息}
+
+  - id: im_personal
+    note: 个人微信/QQ 等日常聊天客户端默认归为生活，避免误算工作或目标内
+    when: {proc: [WeChat.exe, Weixin.exe, QQ.exe, "WeChatAppEx.exe"]}
+    then: {category: life, weight: 0.6, activity: 在聊微信/消息}
 
   # ---------------------------------------------------------------- 学习
   - id: browser_docs
@@ -165,10 +179,15 @@ rules:
     when: {proc: [chrome.exe, msedge.exe, firefox.exe, brave.exe], title_contains: [localhost, 127.0.0.1]}
     then: {category: deep_work, weight: 0.7, activity: 在调试本地服务}
 
+  - id: browser_tech_platform
+    note: 技术竞赛、模型社区与云平台控制台
+    when: {proc: [chrome.exe, msedge.exe, firefox.exe, brave.exe], title_contains: [天池, 阿里云, 腾讯云, 华为云, 火山引擎, Cloudflare, Vercel, Hugging Face, Kaggle, ModelScope, 魔搭]}
+    then: {category: shallow_work, weight: 0.75, activity: 在技术或云平台操作}
+
   - id: app_workbuddy
     note: WorkBuddy 桌面端（窗口标题固定为 WorkBuddy，只能按进程认）
     when: {proc: [WorkBuddy.exe]}
-    then: {category: deep_work, weight: 0.7, activity: 在 WorkBuddy 里干活}
+    then: {category: shallow_work, weight: 0.7, activity: 在 WorkBuddy 里干活}
 
   - id: app_comfy_desktop
     note: ComfyUI 桌面端，搭/跑图像与视频工作流，属于深度工作

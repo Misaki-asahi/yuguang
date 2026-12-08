@@ -10,6 +10,7 @@ import bisect
 import json
 import random
 import re
+import shutil
 import threading
 import time
 from collections import Counter
@@ -747,6 +748,7 @@ def day_labels(day: str, golden_path: Path | str | None = None) -> dict[str, dic
             "expected_category": exp_cat,
             "expected_on_task": exp_ot,
             "note": note,
+            "shot_ref": (it.get("shot_ref") or "").strip(),
         }
     return out
 
@@ -834,6 +836,73 @@ def _build_item_from_store(
     }
 
 
+def _archive_shot(item: dict) -> bool:
+    """将金标条目关联的截图归档到 golden_shots/，防止随默认保留策略清理。"""
+    shot_ref = (item.get("shot_ref") or "").strip().replace("\\", "/")
+    if not shot_ref:
+        return False
+    data_dir = Path(config.DATA).resolve()
+    if shot_ref.startswith("golden_shots/"):
+        return (data_dir / shot_ref).is_file()
+
+    src = (data_dir / shot_ref).resolve()
+    try:
+        src.relative_to(data_dir)
+    except ValueError:
+        return False
+    if not src.is_file():
+        return False
+
+    date_str = re.sub(r"[^0-9A-Za-z_-]", "", str(item.get("date") or "unknown")) or "unknown"
+    st = int(item.get("start_ts") or 0)
+    et = int(item.get("end_ts") or 0)
+    ext = src.suffix.lower() if src.suffix else ".jpg"
+    archive_dir = data_dir / "golden_shots"
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    dst = archive_dir / f"{date_str}_{st}_{et}{ext}"
+    if not dst.exists():
+        shutil.copy2(src, dst)
+
+    item.setdefault("orig_shot_ref", shot_ref)
+    item["shot_ref"] = f"golden_shots/{dst.name}"
+    return True
+
+
+def _backfill_shot_meta(target: dict, store, date: str, st: int, et: int, meta: dict | None) -> None:
+    """当已有金标条目缺少截图或时间戳归属信息时，从 meta 或 store 补齐。"""
+    meta = meta or {}
+    has_ref = bool((target.get("shot_ref") or "").strip())
+    has_ts = target.get("shot_ts") is not None
+    has_proc = bool((target.get("shot_proc") or "").strip())
+    if has_ref and has_ts and has_proc:
+        return
+
+    if not has_ref and meta.get("shot_ref"):
+        target["shot_ref"] = meta["shot_ref"]
+        has_ref = True
+    if not has_ts and meta.get("shot_ts") is not None:
+        target["shot_ts"] = meta["shot_ts"]
+        has_ts = True
+    if not has_proc and meta.get("shot_proc"):
+        target["shot_proc"] = meta["shot_proc"]
+        has_proc = True
+
+    if store is not None and not (has_ref and has_ts and has_proc):
+        with store._lock:
+            row = store.conn.execute(
+                "SELECT * FROM block WHERE date = ? AND start_ts = ? AND end_ts = ? LIMIT 1",
+                (date, st, et),
+            ).fetchone()
+        if row is not None:
+            rkeys = row.keys()
+            if not has_ref and row["shot_ref"]:
+                target["shot_ref"] = row["shot_ref"]
+            if not has_ts and "shot_ts" in rkeys and row["shot_ts"] is not None:
+                target["shot_ts"] = row["shot_ts"]
+            if not has_proc and "shot_proc" in rkeys and row["shot_proc"]:
+                target["shot_proc"] = row["shot_proc"]
+
+
 def upsert_label(
     store,
     ruleset: RuleSet,
@@ -888,15 +957,22 @@ def upsert_label(
                     "expected_on_task": None,
                     "note": "",
                     "labeled_total": labeled_total,
+                    "shot_archived": False,
                 }
             rec = _build_item_from_store(store, ruleset, date, st, et, meta=meta)
             target = {"id": _next_id(items)}
             target.update(rec)
             items.append(target)
+        else:
+            _backfill_shot_meta(target, store, date, st, et, meta)
 
         target["expected_category"] = exp_cat
         target["expected_on_task"] = expected_on_task
         target["note"] = note_str
+
+        archived = False
+        if exp_cat or expected_on_task is not None or note_str:
+            archived = _archive_shot(target)
 
         _write_json_atomic(gpath, data)
         labeled_total = sum(
@@ -909,7 +985,33 @@ def upsert_label(
             "expected_on_task": expected_on_task,
             "note": note_str,
             "labeled_total": labeled_total,
+            "shot_archived": bool(archived),
         }
+
+
+def archive_existing_shots(golden_path: Path | str | None = None) -> dict:
+    """为 golden.json 中已有标注且原图仍在本地的条目补全截图归档。"""
+    gpath = Path(golden_path or config.GOLDEN_PATH)
+    with _FILE_LOCK:
+        if not gpath.exists():
+            return {"checked": 0, "archived": 0}
+        data = json.loads(gpath.read_text(encoding="utf-8"))
+        items = data.get("items") or []
+        checked = 0
+        archived = 0
+        changed = False
+        for it in items:
+            if (it.get("expected_category") or "").strip() not in VALID_CATEGORIES:
+                continue
+            checked += 1
+            before = it.get("shot_ref")
+            if _archive_shot(it):
+                archived += 1
+                if it.get("shot_ref") != before:
+                    changed = True
+        if changed:
+            _write_json_atomic(gpath, data)
+        return {"checked": checked, "archived": archived}
 
 
 def import_labels(

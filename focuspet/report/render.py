@@ -334,7 +334,15 @@ def _blocks(d: dict, existing: dict[str, dict] | None = None,
             continue
 
         ev_text = _evidence(b, d["analyses"])
+        conf_val = _conf_for(b, d["analyses"])
+        key = f"{int(b['start_ts'])}-{int(b['end_ts'])}"
+        saved = existing.get(key)
+
         shot_ref = b.get("shot_ref")
+        if (not shot_ref or not (Path(config.DATA) / shot_ref).exists()) and saved:
+            archived_ref = (saved.get("shot_ref") or "").strip()
+            if archived_ref and (Path(config.DATA) / archived_ref).exists():
+                shot_ref = archived_ref
         if shot_ref and (Path(config.DATA) / shot_ref).exists():
             cap = ""
             shot_proc = (b.get("shot_proc") or "").strip()
@@ -360,9 +368,6 @@ def _blocks(d: dict, existing: dict[str, dict] | None = None,
         else:
             img = '<div class="none">这一段没有留下截图</div>'
 
-        conf_val = _conf_for(b, d["analyses"])
-        key = f"{int(b['start_ts'])}-{int(b['end_ts'])}"
-        saved = existing.get(key)
         exp_cat = (saved.get("expected_category") or "").strip() if saved else ""
         tag_html = ""
         lbl_box = ""

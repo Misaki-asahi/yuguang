@@ -28,6 +28,7 @@ HEARTBEAT = DATA / "heartbeat.txt"
 PENDING_JSONL = DATA / "pending.jsonl"
 GOLDEN_PATH = DATA / "golden.json"
 GOLDEN_BASELINE = DATA / "golden_baseline.json"
+GOLDEN_SHOTS = DATA / "golden_shots"
 
 DEFAULTS = {
     "app": {

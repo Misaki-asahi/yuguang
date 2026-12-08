@@ -121,6 +121,7 @@ python -m unittest discover -s tests -v  # 单元测试套件
   - **快慢双轨与统计修复**：`Scheduler.live_tail_block()` 实现 1 分钟纯规则滑窗快轨，`App._maybe_judge()` 离题提醒不再等 15 分钟 VLM 批次；修复 `Judge` 跨段 `first_ts`/`last_level` 继承与 `l3_daily_cap` 重复弹 L2；取消 `merge_segments` 的 `min(confidence)` 污染，改为同类时长加权与异类短碎片不拉垮宿主；单采样段改按 `poll_sec` 补齐时长。
   - **阶段 4 交互与闭环（2026-11-28）**：`Judge` 新增 `rest_remaining`/`start_rest`/`end_rest` 小休门控；`ControlPanel` 新增一键快捷目标预设（`ui.goal_presets`）、小休开关按钮与金标进度显示；`FixDialog` 支持切换显示今日全部段并默认将纠错同步沉淀进 `golden.json`；日报标注工具栏新增「同时修正账单分类」可选开关（`apply_to_db`）。
   - **错位图防护（2026-11-28）**：`golden` 记录 `shot_ts`/`shot_proc` 并在 `--with-vlm` 下自动跳过跨窗口错位图；日报页面在非本窗口截图下显示醒目提示。
+  - **金标截图永久归档（2026-12-08）**：在日报或纠错保存金标时，自动将对应截图复制归档至 `focuspet/data/golden_shots/`（不随 `shots_days` 滚动清理），保障长期可复测 `--eval-golden --with-vlm`。
 
 > **截图节奏是用户改过的（2026-11-06）**：默认 **600 秒一张**，并关掉「切窗口补拍」
 > （`shot_on_window_change: false`）——不关的话，频繁切窗口会让「每 10 分钟一张」形同虚设。

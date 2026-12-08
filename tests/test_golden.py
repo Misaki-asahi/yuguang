@@ -260,6 +260,99 @@ rules:
             self.assertEqual(res["vlm_stats"]["shot_mismatch"], 1)
             self.assertEqual(res["correct"], 3)  # G001 + G002 + G004(退回规则 learning)
 
+    def test_upsert_label_archives_shot_and_survives_cleanup(self):
+        import copy
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            rs = self._make_rules(t / "rules.yaml")
+            gpath = t / "golden.json"
+            orig_dir = t / "shots" / "2026-12-08"
+            orig_dir.mkdir(parents=True, exist_ok=True)
+            orig_file = orig_dir / "100000.jpg"
+            orig_file.write_bytes(b"fake-jpeg-bytes")
+
+            meta = {
+                "dominant_proc": "Gemini.exe",
+                "dominant_title": "闲聊",
+                "top_windows": [{"proc": "Gemini.exe", "title": "闲聊", "count": 8}],
+                "shot_ref": "shots/2026-12-08/100000.jpg",
+                "shot_ts": 1765160100,
+                "shot_proc": "Gemini.exe",
+            }
+            with patch.object(config, "DATA", t):
+                res = golden.upsert_label(
+                    store=None,
+                    ruleset=rs,
+                    date="2026-12-08",
+                    start_ts=1765160000,
+                    end_ts=1765160300,
+                    expected_category="entertainment",
+                    expected_on_task=False,
+                    note="测试归档",
+                    golden_path=gpath,
+                    meta=meta,
+                )
+            self.assertTrue(res["shot_archived"])
+
+            saved_data = json.loads(gpath.read_text(encoding="utf-8"))
+            item = saved_data["items"][0]
+            self.assertTrue(item["shot_ref"].startswith("golden_shots/"))
+            self.assertEqual(item["orig_shot_ref"], "shots/2026-12-08/100000.jpg")
+            archived_file = t / item["shot_ref"]
+            self.assertTrue(archived_file.exists())
+
+            # 模拟 7 天保留策略删除原截图
+            orig_file.unlink()
+            self.assertFalse(orig_file.exists())
+
+            calls = []
+
+            def fake_analyze(_cfg, batch):
+                calls.append(batch)
+                return ([{
+                    "start_ts": batch["start_ts"],
+                    "end_ts": batch["end_ts"],
+                    "category": "entertainment",
+                    "confidence": 0.9,
+                    "activity": "闲聊",
+                    "evidence": "归档截图可用",
+                }], None)
+
+            cfg = copy.deepcopy(config.DEFAULTS)
+            cfg["analyze"]["model"] = "fake-vl"
+            with patch.object(config, "DATA", t):
+                self.assertEqual(golden._shot_matches_item(item), (True, ""))
+                ev = golden.evaluate(
+                    golden_path=gpath,
+                    ruleset=rs,
+                    baseline_path=t / "no_base.json",
+                    cfg=cfg,
+                    with_vlm=True,
+                    analyze_fn=fake_analyze,
+                    delay_sec=0.0,
+                )
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(ev["correct"], 1)
+
+            # 补归档测试：手工已有未归档截图的标注条目
+            orig_file.write_bytes(b"second-jpeg")
+            manual_item = {
+                "id": "G002",
+                "date": "2026-12-08",
+                "start_ts": 1765160400,
+                "end_ts": 1765160700,
+                "dominant_proc": "Gemini.exe",
+                "shot_ref": "shots/2026-12-08/100000.jpg",
+                "expected_category": "learning",
+            }
+            gpath.write_text(json.dumps({"items": [item, manual_item]}, ensure_ascii=False), encoding="utf-8")
+            with patch.object(config, "DATA", t):
+                arch = golden.archive_existing_shots(gpath)
+            self.assertEqual(arch["checked"], 2)
+            self.assertEqual(arch["archived"], 2)
+            updated = json.loads(gpath.read_text(encoding="utf-8"))
+            self.assertTrue(updated["items"][1]["shot_ref"].startswith("golden_shots/"))
+
 
 if __name__ == "__main__":
     unittest.main()
