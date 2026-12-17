@@ -4,26 +4,24 @@
 
 <h1>FocusPet · 余光</h1>
 
-<p><strong>A gentle Windows desktop companion in your peripheral vision — no screen recording, no cloud lock-in, no judgment.</strong><br/>
-Softly nudges you when you drift off-goal during the day, and delivers an honest, auditable timeline bill at night.</p>
+<p>A quiet Windows desktop companion in your peripheral vision — no screen recording, no forced uploads, no judgment.<br/>
+Gently nudges you when you drift off-goal during the day, and gives you an honest timeline bill at night.</p>
 
 <p>
   <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11-0f172a?style=flat-square&logo=windows" alt="Windows 10/11" />
   <img src="https://img.shields.io/badge/Python-3.11%2B-1e40af?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+" />
-  <img src="https://img.shields.io/badge/Rules-62%20YAML%20%2B%2011%20Volatile-b45309?style=flat-square" alt="62 Rules" />
-  <img src="https://img.shields.io/badge/Privacy-100%25%20Local-15803d?style=flat-square" alt="100% Local" />
-  <img src="https://img.shields.io/badge/Tests-29%20Unit%20Tests-0d9488?style=flat-square" alt="29 Unit Tests" />
+  <img src="https://img.shields.io/badge/Run-100%25%20Local-15803d?style=flat-square" alt="Local" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-475569?style=flat-square" alt="MIT License" /></a>
 </p>
 
 <p>
   <a href="README.md">简体中文</a> | <strong>English</strong>
   &nbsp;&nbsp;·&nbsp;&nbsp;
-  <a href="#why-focuspet">Comparison</a> ·
-  <a href="#key-highlights">Highlights</a> ·
-  <a href="#ui--report-previews">Previews</a> ·
-  <a href="#3-step-quick-start">Quick Start</a> ·
-  <a href="#privacy-by-design">Privacy</a> ·
+  <a href="#how-it-differs">How It Differs</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#previews">Previews</a> ·
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#privacy">Privacy</a> ·
   <a href="#roadmap">Roadmap</a>
 </p>
 
@@ -35,96 +33,97 @@ Softly nudges you when you drift off-goal during the day, and delivers an honest
 
 ---
 
-<a id="why-focuspet"></a>
-## Why FocusPet?
+<a id="how-it-differs"></a>
+## How It Differs
 
-Everyone working on a PC knows that quiet gap at the end of the day:
-> **"I know I didn't get much real work done today — I just can't tell which hours slipped away or what broke my focus."**
+Almost everyone who works or studies on a PC has felt this gap:
+> "I know I didn't get much done today, yet I can't tell which hours slipped away or what broke my focus into pieces."
 
-| Dimension | Traditional App Trackers | Pomodoro / Manual Timers | **FocusPet (余光)** |
+| Aspect | App Time Trackers | Pomodoro / Manual Timers | **FocusPet (余光)** |
 | :--- | :--- | :--- | :--- |
-| **Same App, Different Intent** | Counts process names blindly; cannot tell coding vs. chatting in an AI IDE | Relies on manual start/stop | **Metadata + YAML rules first; optional VLM only on unknown or `volatile` apps** |
-| **Flow Interruption** | Either silent or rigid popups | Forces breaks every 25 minutes | **Zero manual timers; nudges only after you declare a goal and pass 6 strict gates** |
-| **False Positives on Learning** | Flags all video sites as slacking | Requires manual tagging | **Goal types (Work / Study / Casual / Life); studying off-goal never triggers alerts** |
-| **End-of-Day Review** | Plain pie charts of `.exe` names | A few manual checklist lines | **Interactive HTML timeline with evidence zoom, weekly/monthly summaries & local labeling** |
-| **Data Ownership** | Often synced to vendor clouds | Frequently requires accounts | **Local SQLite + standalone HTML reports; sensitive windows never touch disk** |
+| **Knowing what you actually did** | Tracks app names only; cannot tell coding vs. chatting in an AI tool | Relies on manual labels | **Built-in rules for common apps, plus optional vision model check for ambiguous windows** |
+| **Interrupting your flow** | Silent or rigid reminders | Forces breaks every 25 minutes | **No manual timer; nudges softly only after you set a goal and stay off-task** |
+| **Video courses & tutorials** | Often flags all video sites as entertainment | Requires manual switching | **Supports Work / Study / Casual / Life goal types; learning off-goal will not nag you** |
+| **Evening review** | Plain percentage pie charts | Short checklist logs | **Interactive local HTML timeline with screenshots, plus weekly & monthly summaries** |
+| **Where data lives** | Often synced to vendor servers | Usually requires an account | **Stored strictly on your own disk; sensitive apps never get screenshotted or logged by title** |
 
-> [!CAUTION]
-> **What FocusPet is — and is NOT:**
-> FocusPet is built strictly for **personal self-reflection**, NOT employee surveillance or parental control. **Do not install it on someone else's machine.**
-> By default it runs 100% offline with zero continuous screen recording.
+> **Built for personal use on your own computer.**
+> It is not employee monitoring or parental control software — please do not install it on someone else's machine. Everything stays local unless you choose to connect your own model endpoint.
 
 ---
 
-<a id="key-highlights"></a>
-## Key Highlights
+<a id="features"></a>
+## Features
 
-- **Zero-Cost Rules First + Hybrid VLM Fallback**
-  - **62 YAML rules** cover IDEs, terminals, documents, browsers, and games offline at zero cost.
-  - Only unrecognized windows or **11 `volatile` apps** (AI IDEs, chat tools, ComfyUI, etc.) are sampled for an optional OpenAI-compatible Vision Language Model with **interleaved timestamp/window anchors** (`[图 N | HH:MM | proc | title]`).
-- **Goal-Aware Nudge Engine (6-Gate Anti-Nagging Chain)**
-  - **No goal, no alerts**: without a declared daily goal, FocusPet simply records quietly.
-  - **Fast & Slow Dual Track**: a 1-minute sliding rule window handles real-time L1–L3 nudges (`<= 1 min` latency) independently from 15-minute batch summaries, featuring quick goal presets and a one-click **Rest Mode**.
-- **Unobtrusive Desktop Mascot**
-  - Powered by the Juyuan frame-animated sprite pack with **Always on Top / Desktop Only / Hidden** display modes; gently peeks in when you drift and praises sustained 25+ minute deep-focus streaks.
-- **Auditable, Self-Improving Time Bills**
-  - Generates standalone HTML daily (22:00), weekly, and monthly reports with lightbox screenshot inspection and mismatched-window warnings.
-  - Includes a loopback-only (`127.0.0.1`) **inline golden-set labeler** that updates your bill in place and permanently archives labeled screenshots into `data/golden_shots/` for reproducible `--eval-golden --with-vlm` benchmarking.
+- **Automatic local tracking that works offline**
+  - Checks your active window every few seconds and classifies most apps and websites locally using built-in rules (editors, terminals, office docs, browsers, games, etc.) without needing an internet connection.
+  - For browsers or AI apps where one window can serve many purposes, you can optionally connect a vision model to glance at a screenshot only when needed.
+- **Goal-based nudges without nagging**
+  - With no daily goal set, FocusPet simply keeps a quiet log without reminding you.
+  - Once a goal is set (with one-click presets in the panel), it only nudges after sustained distraction. Studying, doing unrelated productive work, or toggling **Rest Mode** keeps alerts silent.
+- **Friendly desktop pet**
+  - The Juyuan desktop pet supports **Always on Top**, **Desktop Only**, and **Hidden** modes. She peeks out with a gentle reminder when you drift for too long, and gives a nod when you stay focused.
+- **Readable reports & quick corrections**
+  - Generates standalone HTML daily reports at 22:00 (configurable), weekly summaries on Sundays, and monthly summaries at month-end.
+  - Click any segment to inspect window stats and zoom into its screenshot, or fix a misclassified block directly from the Fix dialog or report.
 
 ---
 
-<a id="ui--report-previews"></a>
-## UI & Report Previews
+<a id="previews"></a>
+## Previews
 
 <table>
   <tr>
     <td width="38%" align="center" valign="top">
       <img src="focuspet/docs/panel-sample.png" alt="Control Panel Preview" /><br/>
-      <sub><b>Control Panel</b>: Quick goal presets, Rest toggle, live KPIs & golden-set progress</sub>
+      <sub><b>Control Panel</b>: Daily goal, quick presets, Rest toggle, live summary & report links</sub>
     </td>
     <td width="62%" align="center" valign="top">
       <img src="focuspet/docs/weekly-sample.png" alt="Weekly Summary Preview" /><br/>
-      <sub><b>Weekly Summary</b>: Stacked daily bars, category breakdown, clickable daily links & next-week focus tip</sub>
+      <sub><b>Weekly Summary</b>: Daily stacked bars, category breakdown, day-by-day table & next-week tip</sub>
     </td>
   </tr>
   <tr>
     <td colspan="2" align="center">
       <img src="focuspet/docs/monthly-sample.png" width="840" alt="Monthly Summary Preview" /><br/>
-      <sub><b>Monthly Summary</b>: Full-month trend vs. previous month (reads permanent blocks only — safe across screenshot cleanup)</sub>
+      <sub><b>Monthly Summary</b>: Full-month focus trend compared with last month (preserved even after old screenshots expire)</sub>
     </td>
   </tr>
 </table>
 
 ---
 
-<a id="3-step-quick-start"></a>
-## 3-Step Quick Start
+<a id="quick-start"></a>
+## Quick Start
 
 Requirements: **Windows 10 / 11** + **Python 3.11+** (3.12 recommended).
 
 ```powershell
-# 1. Run from the repository root (the folder containing focuspet/)
+# 1. Create a virtual environment from the repository root (the folder containing focuspet/)
 python -m venv .venv
 .venv\Scripts\activate
 pip install -r focuspet\requirements.txt
 
-# 2. Try safely with synthetic demo data (never touches your real screen or DB)
+# 2. Preview safely with synthetic demo data (never touches your real screen or records)
 python -m focuspet --demo
 
-# 3. Verify one capture tick, then launch tray + mascot + control panel
+# 3. Test one capture tick and launch the app (tray + pet + control panel)
 python -m focuspet --once
 python -m focuspet --panel
 ```
 
-> [!TIP]
-> Always invoke `python -m focuspet` from the **repository root** (not inside `focuspet/`). Set your daily goal from the Control Panel or tray menu to activate gentle off-task reminders.
+> **Two quick notes:**
+> 1. Run `python -m focuspet` from the **repository root** (running it after `cd focuspet` will fail to locate the package).
+> 2. Write down your goal for the day in the Control Panel or tray menu to enable gentle off-task reminders.
 
 ---
 
-## Advanced Setup & CLI Reference
+## More Options
 
 <details>
-<summary><b>Desktop Shortcut & Windows Autostart</b></summary>
+<summary>Create a desktop shortcut & enable launch at startup</summary>
+
+Run this snippet in PowerShell from the repository root to add a console-free desktop shortcut:
 
 ```powershell
 $pythonw = (Resolve-Path ".venv\Scripts\pythonw.exe").Path
@@ -137,20 +136,20 @@ $lnk.IconLocation = "$PWD\focuspet\assets\icon.ico"
 $lnk.Save()
 ```
 
-- Autostart via Startup folder shortcut (no registry edits): `.venv\Scripts\python.exe focuspet\scripts\autostart.py install`
+- You can toggle startup launch right inside the Control Panel, or run `.venv\Scripts\python.exe focuspet\scripts\autostart.py install`.
 
 </details>
 
 <details>
-<summary><b>Optional Vision Model (OpenAI-Compatible API)</b></summary>
+<summary>Connect a vision model (optional — works offline without it)</summary>
 
-FocusPet runs completely offline on its 62 YAML rules by default. To enable VLM inspection for `unknown` or `volatile` segments (example uses Zhipu `glm-4v-flash`):
+By default FocusPet stays 100% offline. If you want an AI model to check ambiguous browser tabs or multi-purpose apps, connect any OpenAI-compatible vision endpoint (Zhipu `glm-4v-flash` shown below):
 
 ```powershell
 setx FOCUSPET_KEY "your_api_key"
 ```
 
-Then configure `focuspet/config.yaml` (auto-created on first run and gitignored):
+Then edit `focuspet/config.yaml` (created on first launch):
 
 ```yaml
 analyze:
@@ -158,99 +157,68 @@ analyze:
   endpoint: "https://open.bigmodel.cn/api/paas/v4"
   model: "glm-4v-flash"
   max_tokens: 1024
-  trust_vlm_volatile: false
 ```
 
-Restart FocusPet after updating environment variables or config.
+Restart FocusPet for changes to take effect.
 
 </details>
 
 <details>
-<summary><b>CLI Commands & Golden-Set Evaluation</b></summary>
+<summary>Common commands</summary>
 
 ```powershell
-python -m focuspet --headless            # Background daemon without GUI
-python -m focuspet --report              # Render & open today's daily bill
-python -m focuspet --render-all-reports  # Re-render all historical daily bills
-python -m focuspet --weekly              # Render & open weekly summary
-python -m focuspet --monthly             # Render & open monthly summary
-python -m focuspet --export-golden 100   # Stratified export of 100 golden samples
-python -m focuspet --eval-golden         # Offline rule benchmark (add --with-vlm for VLM)
-python -m focuspet --duration 60         # 60s self-check run
-python -m unittest discover -s tests -v  # Run all 29 isolated unit tests
+python -m focuspet --panel               # Open or focus the control panel
+python -m focuspet --headless            # Run quietly in the background without GUI
+python -m focuspet --report              # Generate and open today's report
+python -m focuspet --render-all-reports  # Regenerate all historical daily reports
+python -m focuspet --weekly              # Generate and open the weekly summary
+python -m focuspet --monthly             # Generate and open the monthly summary
+python -m focuspet --duration 60         # Run a 60-second check and exit
 ```
 
-See [focuspet/README.md](focuspet/README.md) for the complete Chinese developer handbook.
+See [focuspet/README.md](focuspet/README.md) for the full Chinese user manual.
 
 </details>
 
 <details>
-<summary><b>Architecture & Repository Layout</b></summary>
+<summary>Contributing (for developers)</summary>
 
-```text
-Every 5s    Active window (title + proc + parent) ──► sample table     (local, zero cost)
-Every 10m   Multi-screen crop + dHash dedup       ──► data/shots/      (sensitive apps skipped)
-Every 1m    Fast-track rules + 15m slow batch     ──► analysis / block (6-gate off-task judge)
-Daily 22:00 Standalone interactive HTML bills     ──► data/reports/    (inline golden labeling)
-```
+Issues and Pull Requests are welcome. You can tweak app categorization directly in [rules.yaml](focuspet/config/rules.yaml). If you change any code, please run the unit test suite from the repository root before submitting:
 
-```text
-focuspet/
-├─ capture/          ctypes window probe, multi-monitor crop/dHash screenshotter, SQLite WAL
-├─ analyze/          YAML rules, anchored VLM client, fast/slow scheduler, aggregator, golden eval
-├─ judge/            6-gate off-task chain, L1-L3 nudges & praise, corrections loop
-├─ report/           Daily / weekly / monthly HTML renderers & templates
-├─ ui/               System tray, Juyuan mascot, unified QSS theme, control panel, settings & fix dialogs
-├─ anim/             WebP sprite manifest & frame player
-├─ label_server.py   Loopback 127.0.0.1 HTTP server for inline report labeling
-└─ config/rules.yaml 62 classification rules + 11 volatile processes
-tests/               29 sandboxed unittest suites (no real DB or network)
+```powershell
+python -m unittest discover -s tests -v
 ```
 
 </details>
 
 ---
 
-<a id="privacy-by-design"></a>
-## Privacy by Design
+<a id="privacy"></a>
+## Privacy
 
-- **Automatic Retention Cleanup**: Raw screenshots in `focuspet/data/shots/` auto-purge after **7 days** by default (only user-labeled golden samples are archived to `data/golden_shots/`).
-- **Sensitive App & Keyword Masking**: Password managers and banking tools are never screenshotted or logged by title; titles matching sensitive keywords are scrubbed to `<sensitive>`.
-- **Three Privacy Tiers**: `local` (never upload screenshots), `masked` (default — crops out the taskbar before VLM calls), and `meta_only` (metadata only).
-- **Zero User Data in Git**: `focuspet/data/`, `config.yaml`, SQLite DBs, and personal batch scripts are strictly excluded via `.gitignore`.
+- **Offline by default**: Nothing leaves your machine unless you explicitly fill in a model endpoint in settings.
+- **Automatic screenshot cleanup**: Screenshots stay under `focuspet/data/shots/` and are deleted automatically after 7 days by default.
+- **Sensitive apps skipped**: Password managers and banking tools are never screenshotted or logged by title; titles matching sensitive words are masked to `<sensitive>`.
+- **Three privacy modes**: Choose between local-only, masked (default — crops out the taskbar before sending images), or metadata-only.
+- **Clean repository**: Databases, user configs, screenshots, and reports are excluded via `.gitignore`.
 
 ---
 
 <a id="roadmap"></a>
 ## Roadmap
 
-- [x] Windows window probe, multi-monitor crop-then-dHash capture, SQLite WAL store
-- [x] 62 YAML rules + anchored VLM hybrid scheduler + correction feedback loop
-- [x] Fast/slow dual-track 6-gate alerts, Juyuan mascot, quick goal presets & Rest Mode
-- [x] Redesigned daily/weekly/monthly HTML reports + inline golden labeling + permanent shot archive + 29 unit tests
-- [ ] Standalone PyInstaller `.exe` bundle for zero-setup installation
-- [ ] Cross-month trend lines & annual time review report
-- [ ] GitHub Actions CI & multi-VLM golden benchmark comparison
+- [x] Background window tracking, customizable app rules & optional vision model support
+- [x] Goal-based nudges, Rest Mode & desktop pet companion
+- [x] Daily, weekly, and monthly local HTML time reports
+- [ ] Standalone installer/executable so no Python setup is required
+- [ ] Multi-month trend charts & annual summary report
+- [ ] Friendlier in-app UI for editing app classification rules
 
 ---
 
-## Credits & Design Document
+## Credits & Licensing
 
-- **Concept & Ideation**: Inspired by **yv-bai**, core idea contributor and collaborator.
-- **Full Design Document** (Chinese): [余光_流程_大纲_设计方案_v1.1.docx](余光_流程_大纲_设计方案_v1.1.docx) (Markdown sources under `content/`, compiled with `python build_doc.py`).
-- **Contributing**: Issues and Pull Requests are welcome! Please run `python -m unittest discover -s tests -v` before submitting.
-
----
-
-## License & Asset Licensing
-
-> All **source code and documentation** in this repository are licensed under the [MIT License](LICENSE). **Third-party pet animation assets** are governed by separate terms and are **NOT** covered by MIT.
-
-- **Desktop Pet Animation Assets**: Adapted from `pets/claude` in [hunmer/aboutme-pets](https://github.com/hunmer/aboutme-pets), upstream [PC2005-cloud/dsh-pet](https://github.com/PC2005-cloud/dsh-pet). Used with permission from the asset author for this non-commercial public repository, subject to: **non-commercial use only, and attribution to the upstream repository when redistributed publicly**. Converted files reside in `focuspet/assets/pet/juyuan-pack/`; see [`ASSETS-LICENSE.md`](focuspet/assets/pet/juyuan-pack/ASSETS-LICENSE.md) for details.
-- **Static Character Portrait**: `focuspet/assets/pet/juyuan/pose.png` is original artwork created for this project and released under MIT with the repository.
-
----
-
-<div align="center">
-<sub>If FocusPet helps you see where your day really went, consider giving it a ⭐️ Star!</sub>
-</div>
+- Original concept by **yv-bai**, core idea contributor and collaborator.
+- Source code and documentation are released under the [MIT License](LICENSE). **Third-party desktop pet animation assets** carry separate restrictions and are **NOT** covered by MIT:
+  - **Desktop Pet Animations**: Adapted from `pets/claude` in [hunmer/aboutme-pets](https://github.com/hunmer/aboutme-pets), upstream [PC2005-cloud/dsh-pet](https://github.com/PC2005-cloud/dsh-pet). Used with permission from the author for this non-commercial public repository: **non-commercial use only, and credit the upstream repository when redistributed publicly**. Converted files live in `focuspet/assets/pet/juyuan-pack/` (`ASSETS-LICENSE.md`).
+  - **Static Character Portrait**: `focuspet/assets/pet/juyuan/pose.png` is original artwork created for this project and licensed under MIT.
