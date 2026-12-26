@@ -11,9 +11,9 @@ from __future__ import annotations
 
 import ctypes
 import sys
+import threading
 from ctypes import wintypes
 from dataclasses import dataclass
-from functools import lru_cache
 
 IS_WINDOWS = sys.platform == "win32"
 if IS_WINDOWS:
@@ -47,29 +47,68 @@ def enable_dpi_awareness() -> None:
             pass
 
 
-@lru_cache(maxsize=512)
+_PROC_CACHE_LOCK = threading.Lock()
+_PROC_CACHE_MAX = 512
+# 缓存键带进程 create_time，彻底防止长跑数天后 Windows PID 复用导致敏感进程漏判
+_PROC_INFO_CACHE: dict[int, tuple[float, str, str]] = {}
+
+
+def _clear_proc_cache() -> None:
+    with _PROC_CACHE_LOCK:
+        _PROC_INFO_CACHE.clear()
+
+
+def _proc_pair(pid: int) -> tuple[str, str]:
+    """查询 (进程名, 父进程名)，校验 create_time 避免 PID 复用张冠李戴。
+
+    若目标进程为提权窗口（如管理员运行的密码管理器）导致 create_time 报 AccessDenied，
+    仍尽量直接读取进程名而不缓存，确保敏感进程拦截不会静默失效。
+    """
+    if pid <= 0:
+        return "", ""
+    try:
+        import psutil
+        p = psutil.Process(pid)
+    except Exception:
+        with _PROC_CACHE_LOCK:
+            _PROC_INFO_CACHE.pop(pid, None)
+        return "", ""
+
+    ct: float | None = None
+    try:
+        ct = float(p.create_time())
+    except Exception:
+        with _PROC_CACHE_LOCK:
+            _PROC_INFO_CACHE.pop(pid, None)
+
+    if ct is not None:
+        with _PROC_CACHE_LOCK:
+            cached = _PROC_INFO_CACHE.get(pid)
+            if cached is not None and cached[0] == ct:
+                return cached[1], cached[2]
+
+    try:
+        name = p.name() or ""
+    except Exception:
+        name = ""
+    try:
+        par = p.parent()
+        parent = (par.name() or "") if par else ""
+    except Exception:
+        parent = ""
+
+    # 仅在拿到 create_time 且成功读到进程名时写入缓存，防止瞬时异常或提权进程污染缓存
+    if ct is not None and name:
+        with _PROC_CACHE_LOCK:
+            if len(_PROC_INFO_CACHE) >= _PROC_CACHE_MAX:
+                _PROC_INFO_CACHE.clear()
+            _PROC_INFO_CACHE[pid] = (ct, name, parent)
+    return name, parent
+
+
 def _proc_name(pid: int) -> str:
-    """进程名查询。缓存是必须的——每 5 秒一次 CreateProcess 查询肉眼可见地吃 CPU。"""
-    if pid <= 0:
-        return ""
-    try:
-        import psutil
-        return psutil.Process(pid).name() or ""
-    except Exception:
-        return ""
-
-
-@lru_cache(maxsize=512)
-def _parent_name(pid: int) -> str:
-    """父进程名。Steam / Epic 启动的游戏，游戏进程名千奇百怪，但父进程是启动器。"""
-    if pid <= 0:
-        return ""
-    try:
-        import psutil
-        par = psutil.Process(pid).parent()
-        return par.name() if par else ""
-    except Exception:
-        return ""
+    """进程名查询（按 PID + create_time 缓存，防 PID 复用）。"""
+    return _proc_pair(pid)[0]
 
 
 def foreground() -> WindowInfo | None:
@@ -84,9 +123,9 @@ def foreground() -> WindowInfo | None:
         _u.GetWindowTextW(hwnd, buf, 512)
         pid = wintypes.DWORD()
         _u.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        proc, parent = _proc_pair(pid.value)
         return WindowInfo(hwnd=hwnd, title=buf.value or "",
-                          pid=pid.value, proc=_proc_name(pid.value),
-                          parent=_parent_name(pid.value))
+                          pid=pid.value, proc=proc, parent=parent)
     except Exception:
         return None
 

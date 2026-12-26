@@ -22,7 +22,7 @@ except Exception:            # pragma: no cover
 def dhash(img: Image.Image, size: int = 8) -> int:
     """差分哈希：比 pHash 快约 3 倍，且对打字时的小变化更敏感。"""
     g = img.convert("L").resize((size + 1, size), Image.LANCZOS)
-    px = list(g.getdata())
+    px = list(g.get_flattened_data() if hasattr(g, "get_flattened_data") else g.getdata())
     bits = 0
     row = size + 1
     for r in range(size):
@@ -110,12 +110,21 @@ class Capturer:
             return None
 
     # ---------------------------------------------------------------- 主路径
-    def shot(self, now: float | None = None,
-             rect: tuple[int, int, int, int] | None = None) -> tuple[str, int] | None:
+    def shot(
+        self,
+        now: float | None = None,
+        rect: tuple[int, int, int, int] | None = None,
+        before_save=None,
+        require_crop: bool = False,
+    ) -> tuple[str, int] | None:
         """截一张、先裁剪、再去重并存下来，返回 (相对路径, dhash)。
 
-        先按前台窗口裁剪（或裁掉任务栏）再算 dHash 与黑屏检测，避免小窗口翻页被全屏背景吞掉。
+        先按前台窗口裁剪（或裁掉任务栏）再算 dHash 与黑屏检测，避免小窗口翻页被全屏背景吞掉；
+        require_crop=True 时若窗口矩形缺失或过小无法裁剪，直接返回 None，绝不退回整屏抓取；
+        传入 before_save 回调时在内存阶段先复核前台窗口，不通过则直接放弃，绝不落盘、不污染 _last_hash。
         """
+        if require_crop and not rect:
+            return None
         img = self.grab(rect=rect)
         if img is None:
             return None
@@ -130,6 +139,8 @@ class Capturer:
             if r - l >= 160 and b - t >= 120:
                 img = img.crop((l, t, r, b))
                 cropped = True
+            elif require_crop:
+                return None
 
         if not cropped:
             # 没裁窗口时才需要手工裁任务栏和通知区（16.2 的脱敏定义）
@@ -145,7 +156,9 @@ class Capturer:
         h = dhash(img)
         if self._last_hash is not None and hamming(h, self._last_hash) <= 6:
             return None
-        self._last_hash = h
+
+        if before_save is not None and not before_save():
+            return None
 
         img.thumbnail((self.max_side, self.max_side))
 
@@ -158,6 +171,7 @@ class Capturer:
             img.save(path, "JPEG", quality=self.quality, optimize=True)
         except Exception:
             return None
+        self._last_hash = h
         rel = path.relative_to(config.DATA).as_posix()
         return rel, h
 

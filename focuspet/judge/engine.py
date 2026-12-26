@@ -22,6 +22,7 @@ class Verdict:
     reason: str
     rule_id: str = ""
     block_id: int | None = None
+    seg_start: int = 0
 
 
 QUIET = Verdict(0, "")
@@ -73,25 +74,41 @@ class Judge:
         if conf < 0.7:
             return QUIET
 
-        # 5) 持续时长：短于阈值的切换大多是无意识的顺手点击
-        dur_min = (int(block["end_ts"]) - int(block["start_ts"])) / 60.0
+        # 5) 持续时长：只从「目标生效时刻」之后起算，绝不把声明目标前的消耗追溯算成离题
+        block_start = int(block["start_ts"])
+        goal_started = int(goal["started_ts"]) if "started_ts" in goal.keys() else 0
+        eff_start = max(block_start, goal_started)
+        dur_min = max(0.0, (int(block["end_ts"]) - eff_start) / 60.0)
         if dur_min < float(self.j.get("off_task_minutes", 3)):
             return QUIET
 
-        # 6) 冷却期（状态按天重置，跨零点不串味）。冷却挡的是「新的一次」，
-        #    同一段离题的升级不受冷却限制，否则永远升不到 L2（3.5）。
+        # 6) 冷却期（所有消耗类共用按天状态与日上限，防止娱乐/无目的来回切让上限翻倍）。
+        #    仅在同一连续离题段内升级；若中间切回过工作/空闲形成新离题段，冷却期内保持静音，
+        #    过冷却期后再从 L1 重新起算，绝不跳升 L2/L3。
         cooldown = float(self.j.get("cooldown_minutes", 10)) * 60
-        state = self.store.kv_get(f"cooldown:{cat}", {}) or {}
+        state = self.store.kv_get("cooldown:consuming", {}) or {}
         today = time.strftime("%Y-%m-%d", time.localtime(now))
         if state.get("day") != today:
             state = {"day": today}
 
-        idle_gap = now - int(state.get("last", 0))
+        last_ts = int(state.get("last", 0))
+        idle_gap = now - last_ts
         cap_l3 = int(self.j.get("l3_daily_cap", 5))
         cap_l2 = int(self.j.get("l2_daily_cap", 12))
+        prev_seg_start = int(state.get("seg_start", 0))
+        # 若新消耗段的起点晚于上次提醒时刻（说明中途离开过消耗类）或明显晚于上段起点，视为新离题段
+        is_new_episode = bool(
+            last_ts > 0 and (
+                block_start > last_ts
+                or (prev_seg_start > 0 and block_start - prev_seg_start > 90)
+            )
+        )
         if idle_gap >= cooldown:
             # 冷却期已过，作为新的一段离题重新从 L1 起算
             level = 1
+        elif is_new_episode:
+            # 冷却期内切回工作后再次开始娱乐：守住冷却静默，不沿用上一段进度跳升 L2/L3
+            return Verdict(0, "cooldown")
         else:
             level = self._level(block, now, state)       # 同一段，最多升一级
             if level >= 3 and int(state.get("l3_today", 0)) >= cap_l3:
@@ -110,7 +127,7 @@ class Judge:
             return QUIET
 
         return Verdict(level, f"{cat} 持续 {dur_min:.0f} 分钟",
-                       rule_id=cat, block_id=block.get("id"))
+                       rule_id=cat, block_id=block.get("id"), seg_start=block_start)
 
     # ---------------------------------------------------------------- 小休
     def rest_remaining(self, now: int | None = None) -> int:
@@ -207,12 +224,14 @@ class Judge:
         if verdict.level <= 0:          # 没提醒就不该留记录
             return
         now = int(now or time.time())
-        key = f"cooldown:{verdict.rule_id}"
+        key = "cooldown:consuming"
         state = self.store.kv_get(key, {}) or {}
         today = time.strftime("%Y-%m-%d", time.localtime(now))
         if state.get("day") != today:
             state = {"day": today}
         state["last"] = now
+        if verdict.seg_start > 0:
+            state["seg_start"] = int(verdict.seg_start)
         if verdict.level == 1:
             # 新的一段离题开始：重置起点与等级，避免继承当天前一次离题的进度
             state["first_ts"] = now
@@ -225,4 +244,4 @@ class Judge:
         elif verdict.level >= 3:
             state["l3_today"] = int(state.get("l3_today", 0)) + 1
         self.store.kv_set(key, state)
-        self.store.add_intervention(verdict.level, verdict.rule_id, verdict.reason)
+        self.store.add_intervention(verdict.level, verdict.rule_id, verdict.reason, ts=now)

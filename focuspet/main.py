@@ -9,11 +9,13 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import time
 import traceback
+from pathlib import Path
 
-from . import config, maintenance
+from . import config, maintenance, singleton
 from .analyze.aggregate import CONSUMING, fmt_duration
 from .analyze.rules import RuleSet
 from .analyze.scheduler import Scheduler
@@ -71,8 +73,6 @@ class App:
     def tick(self, now: float | None = None) -> dict:
         now = float(now or time.time())
         cap = self.cfg["capture"]
-        poll = int(cap.get("window_poll_sec", 5))
-        self.store.kv_set("poll_sec", poll)
 
         idle = winmod.idle_seconds()
         if idle >= float(cap.get("idle_threshold_sec", 300)):
@@ -90,49 +90,78 @@ class App:
         if winmod.is_sensitive_proc(win.proc, priv.get("sensitive_procs", [])):
             self.store.insert_sample(int(now), win.proc, "<sensitive>", None, None,
                                      sensitive=1)
+            self._last_win = None
             heartbeat()
             return {"state": "sensitive", "proc": win.proc}
 
         title = winmod.masked_title(win.title, priv.get("sensitive_keywords", []))
         sensitive = 1 if title == "<sensitive>" else 0
+        # 统一接入规则表中的 sensitive: true（如支付、密码管理器等），确保采集与调度口径一致
+        if not sensitive and self.rules.classify_default_only(win.proc, win.title, win.parent).sensitive:
+            title = "<sensitive>"
+            sensitive = 1
+
+        # 标题稳定守卫必须先于截图判断：刚切窗的头几秒不触发 settled 补拍，防止画面与标题错位
+        key = win.key()
+        if key != self._last_win:
+            self._key_changed_at = now
+        settled_flag = 1 if (now - self._key_changed_at) >= TITLE_SETTLE_SEC else 0
 
         shot_path = None
         dhash = None
         if not sensitive and priv.get("mode") != "meta_only":
             due = (now - self._last_shot) >= float(cap.get("shot_interval_sec", 600))
             changed = (cap.get("shot_on_window_change", True)
-                       and self._last_win is not None and win.key() != self._last_win)
+                       and self._last_win is not None and key != self._last_win)
             # 切过去停住了再补一张：volatile/unknown 窗口内容多变，缩短补拍冷却到 60s
             fast_settle = (self.rules.is_volatile(win.proc)
                            or self.rules.classify(win.proc, title, win.parent).category == "unknown")
             settle_gap = (float(cap.get("volatile_settle_gap_sec", 60))
                           if fast_settle else float(cap.get("shot_settle_gap_sec", 120)))
-            settled = (cap.get("shot_on_window_settle", True)
-                       and win.key() != self._shot_win
-                       and (now - self._key_changed_at) >= 5
-                       and (now - self._last_shot) >= settle_gap)
-            if due or changed or settled:
-                self._last_shot = now
-                self._shot_win = win.key()
+            settled_shot = (cap.get("shot_on_window_settle", True)
+                            and key != self._shot_win
+                            and (now - self._key_changed_at) >= 5
+                            and (now - self._last_shot) >= settle_gap)
+            if due or changed or settled_shot:
                 if not cap.get("shot_fullscreen", False) and winmod.is_fullscreen(win.hwnd):
+                    self._last_shot = now
+                    self._shot_win = key
                     log.debug("全屏窗口跳过截图：%s", win.proc)
                 else:
-                    rect = None
-                    if cap.get("crop_to_window", True):
-                        rect = winmod.window_rect(win.hwnd)
-                    got = self.capturer.shot(now, rect=rect)
-                    if got:
-                        shot_path, dhash = got
+                    want_crop = bool(cap.get("crop_to_window", True))
+                    rect = winmod.window_rect(win.hwnd) if want_crop else None
+                    if want_crop and rect is None:
+                        log.debug("未能获取前台窗口矩形，为防误截其他窗口跳过本次截图：%s", win.proc)
+                    else:
+                        def _still_safe_same_window() -> bool:
+                            # 在内存落盘前复核前台窗口，防范抓屏瞬间切入密码管理器/支付窗口的 TOCTOU 竞态
+                            win_after = winmod.foreground()
+                            if win_after is None or win_after.hwnd != win.hwnd:
+                                return False
+                            if winmod.is_sensitive_proc(win_after.proc, priv.get("sensitive_procs", [])):
+                                return False
+                            if winmod.masked_title(win_after.title, priv.get("sensitive_keywords", [])) == "<sensitive>":
+                                return False
+                            if self.rules.classify_default_only(
+                                win_after.proc, win_after.title, win_after.parent
+                            ).sensitive:
+                                return False
+                            return True
 
-        # 标题稳定守卫：刚切过去的头几秒，窗口标题可能还是上一个页面的
-        # （网页端换标题有延迟），这条采样照记，但标记 unsettled，分类时跳过。
-        key = win.key()
-        if key != self._last_win:
-            self._key_changed_at = now
-        settled = 1 if (now - self._key_changed_at) >= TITLE_SETTLE_SEC else 0
+                        got = self.capturer.shot(
+                            now, rect=rect,
+                            before_save=_still_safe_same_window,
+                            require_crop=want_crop,
+                        )
+                        if got:
+                            shot_path, dhash = got
+                            self._last_shot = now
+                            self._shot_win = key
+                        else:
+                            log.debug("本次未落盘截图（黑屏/重帧/窗口过小或前台已切窗）")
 
         sid = self.store.insert_sample(int(now), win.proc, title, shot_path, dhash,
-                                       sensitive=sensitive, settled=settled,
+                                       sensitive=sensitive, settled=settled_flag,
                                        parent=win.parent)
         self._last_win = key
         heartbeat()
@@ -158,6 +187,9 @@ class App:
     # ---------------------------------------------------------------- 分析
     def analysis_loop(self) -> None:
         while not self._stop:
+            if self.paused:
+                self._sleep(5)
+                continue
             try:
                 n = self.scheduler.run()
                 if n:
@@ -209,18 +241,32 @@ class App:
     def report_loop(self) -> None:
         while not self._stop:
             try:
-                day = day_of(time.time())
+                now_ts = time.time()
+                today = day_of(now_ts)
+                yesterday = day_of(now_ts - 86400)
                 hh, mm = self._report_hm()
-                now = time.localtime()
-                if (now.tm_hour, now.tm_min) >= (hh, mm) and self._last_report_day != day:
+                now = time.localtime(now_ts)
+                # 若昨晚 22:00 关机/休眠错过日报，次日启动时若昨日有数据自动补发
+                due_day = today if (now.tm_hour, now.tm_min) >= (hh, mm) else yesterday
+                need_daily = (
+                    self._last_report_day < due_day
+                    and (due_day == today or bool(self.store.blocks(due_day)) or self.store.sample_count(due_day) > 0)
+                )
+                if need_daily:
                     from .report.render import render_day
+                    # 出日报前先冲刷所有已结束批次，避免尾部时间段竞态漏进日报
+                    try:
+                        self.scheduler.run()
+                    except Exception:
+                        log.debug("日报前冲刷批次失败（继续生成日报）", exc_info=True)
                     # 出日报前先让模型复核一遍：低置信度重判 + 规则巡检 + 目标匹配
-                    self._auto_review(day)
-                    path = render_day(self.cfg, self.store, day, ruleset=self.rules)
-                    self._last_report_day = day
-                    self.store.kv_set("last_report_day", day)
+                    self._auto_review(due_day)
+                    path = render_day(self.cfg, self.store, due_day, ruleset=self.rules)
+                    self._last_report_day = due_day
+                    self.store.kv_set("last_report_day", due_day)
                     log.info("日报完成：%s", path)
-                    self.notify("今日日报", self._digest(day))
+                    title_lbl = "今日日报" if due_day == today else f"补发日报（{due_day}）"
+                    self.notify(title_lbl, self._digest(due_day))
                     self.maintenance()
                     # 周报/月报跟着日报一起出、一起提醒
                     self._maybe_period_reports(now)
@@ -315,6 +361,7 @@ class App:
 
     def apply_runtime_settings(self) -> None:
         """偏好设置保存后立即同步给运行中的调度器与桌宠。"""
+        self.store.kv_set("poll_sec", int(self.cfg["capture"].get("window_poll_sec", 5)))
         self.scheduler.reload_config()
         pet = getattr(self, "pet", None)
         if pet is not None and hasattr(pet, "set_wander"):
@@ -349,6 +396,9 @@ class App:
 
         need_kw = self.rules.is_multi_purpose(proc)
         kw = extract_keyword(title) if (need_kw and title) else ""
+        # 多用途浏览器/通用容器拿不到有效标题关键词时绝不静默升级为整款软件免提醒
+        if need_kw and not kw:
+            return None
         label_txt = f"{proc} · {kw}" if kw else proc
         return proc, kw, label_txt
 
@@ -387,10 +437,14 @@ class App:
         import threading
         from .label_server import LabelServer
 
-        self.maintenance()
+        self.store.kv_set("poll_sec", int(self.cfg["capture"].get("window_poll_sec", 5)))
+        # 启动清理放后台线程异步执行，避免过期截图目录与 SQLite prune 阻塞 Qt 主线程
+        threading.Thread(target=self.maintenance, name="startup-maint", daemon=True).start()
         port = int(self.cfg.get("report", {}).get("label_port", 18923))
         self.label_server = LabelServer(self.store, self.rules, port=port, cfg=self.cfg)
-        self.label_server.start()
+        if not self.label_server.start():
+            log.warning("本地标注服务（端口 %d）未能启动，日报校准将保持离线暂存模式", port)
+            self.label_server = None
         self.threads = [
             threading.Thread(target=self.capture_loop, name="capture", daemon=True),
             threading.Thread(target=self.analysis_loop, name="analyze", daemon=True),
@@ -435,7 +489,8 @@ def _cmd_unknown(store, days: int = 2) -> None:
     for r in rows:
         if r["idle"] or r["sensitive"] or not (r["proc"] or ""):
             continue
-        hit = rs.classify(r["proc"], r["title"] or "")
+        par = r["parent"] if "parent" in r.keys() else ""
+        hit = rs.classify(r["proc"], r["title"] or "", par or "")
         if hit.category == "unknown" and not hit.sensitive:
             counter[((r["proc"] or "").lower(), (r["title"] or "").strip()[:64])] += 1
 
@@ -515,24 +570,80 @@ def _cmd_suggest_rules(store, days: int = 7) -> None:
           "不会直接当成 0.9 的硬结论。")
 
 
+def _check_no_running_daemon(store, cmd_label: str) -> None:
+    """操作真实主库前检查常驻进程是否在跑，避免跨进程并发写同一时间窗。"""
+    try:
+        if Path(store.path).resolve() == Path(config.DB_PATH).resolve():
+            pid = singleton._read_pid()
+            if pid and pid != os.getpid() and singleton._alive(pid):
+                raise RuntimeError(f"检测到后台常驻余光正在运行，请先退出常驻进程后再执行 {cmd_label}")
+    except RuntimeError:
+        raise
+    except Exception:
+        pass
+
+
 def _cmd_reclassify(cfg, store, day: str) -> int:
-    """用当前规则重跑某一天：只重算 analysis / block，采样和截图不动。"""
+    """用当前规则重跑某一天：保护人工纠错、个人规则与敏感段，中途失败完整回滚原数据。"""
+    import re
+    from .analyze import aggregate
     from .analyze.scheduler import Scheduler
     from .capture.store import day_bounds, day_of
 
-    sched = Scheduler(cfg, store)
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(day or "").strip()):
+        raise ValueError(f"日期格式错误，应为 YYYY-MM-DD：{day}")
     start, end = day_bounds(day)
+    _check_no_running_daemon(store, "--reclassify")
+
+    sched = Scheduler(cfg, store)
     limit = min(end, int(time.time())) if day == day_of(time.time()) else end
-    store._exec("DELETE FROM analysis WHERE date = ?", (day,))
-    store._exec("DELETE FROM block WHERE date = ?", (day,))
+    # 完整备份当天全部 analysis 行；保护集合涵盖 manual / user_rules / sensitive
+    existing = [dict(r) for r in store.analyses(day)]
+    protected = [r for r in existing if (r["source"] or "") in aggregate.LOCKED_SOURCES]
+    prot_ranges = [(int(r["start_ts"]), int(r["end_ts"])) for r in protected]
+
     batches = 0
-    ws = start
-    while ws + sched.batch_sec <= limit:
-        if sched.process_window(ws, ws + sched.batch_sec):
-            batches += 1
-        ws += sched.batch_sec
+    try:
+        store._exec(
+            "DELETE FROM analysis WHERE date = ?"
+            " AND COALESCE(source, '') NOT IN ('user_rules', 'manual', 'sensitive')"
+            " AND COALESCE(activity, '') NOT LIKE '敏感窗口%'"
+            " AND COALESCE(activity, '') <> '（个人习惯）'",
+            (day,),
+        )
+        ws = start
+        while ws < limit:
+            we = min(limit, ws + sched.batch_sec)
+            # --reclassify 明确按本地规则重跑（不发云端模型），且保护原有与新生成的受保护行
+            if sched.process_window(ws, we, protected_ranges=prot_ranges, allow_vlm=False):
+                batches += 1
+            ws = we
+    except Exception:
+        # 任何批次异常立即整日恢复备份，杜绝后半天非受保护行丢失
+        store.restore_analysis(start, end, existing)
+        raise
+
+    # 合并当天当前全部受保护行（含原有 protected 与本次重跑新生成的 user_rules / sensitive 行）
+    after_rows = [dict(r) for r in store.analyses(day)]
+    all_protected = [
+        r for r in after_rows
+        if (r["source"] or "") in aggregate.LOCKED_SOURCES
+        or "敏感窗口" in str(r["activity"] or "")
+        or str(r["activity"] or "") == "（个人习惯）"
+    ]
+    if all_protected:
+        fresh = [
+            r for r in after_rows
+            if (r["source"] or "") not in aggregate.LOCKED_SOURCES
+            and "敏感窗口" not in str(r["activity"] or "")
+            and str(r["activity"] or "") != "（个人习惯）"
+        ]
+        merged_rows = Scheduler._overlay_protected(fresh, all_protected)
+        store.restore_analysis(start, end, merged_rows)
+
     blocks = sched.rebuild(day)
-    print(f"{day} 重新分类完成：{batches} 个批次 → {len(blocks)} 段时间块")
+    kept_msg = f"（已保留 {len(all_protected)} 条人工纠错/个人规则/敏感段）" if all_protected else ""
+    print(f"{day} 重新分类完成：{batches} 个批次 → {len(blocks)} 段时间块{kept_msg}")
     return 0
 
 
@@ -640,25 +751,44 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.fill_unknown:
         store = Store()
-        sched = Scheduler(cfg, store)
-        n = sched.fill_unknowns(hours=args.fill_unknown, force=True)
-        left = [b for b in store.blocks(day_of(time.time())) if b["category"] == "unknown"]
-        print(f"补洞：重跑 {n} 个窗口，今天还剩 {len(left)} 段未识别")
-        store.close()
+        try:
+            _check_no_running_daemon(store, "--fill-unknown")
+            sched = Scheduler(cfg, store)
+            n = sched.fill_unknowns(hours=args.fill_unknown, force=True)
+            left = [b for b in store.blocks(day_of(time.time())) if b["category"] == "unknown"]
+            print(f"补洞：重跑 {n} 个窗口，今天还剩 {len(left)} 段未识别")
+        except RuntimeError as exc:
+            print(str(exc))
+            return 1
+        finally:
+            store.close()
         return 0
 
     if args.review or args.rule_check or args.match_goal:
-        store = Store()
-        sched = Scheduler(cfg, store)
+        import re
+        from .capture.store import day_bounds
         raw = args.review or args.rule_check or args.match_goal
-        day = day_of(time.time()) if raw == "today" else raw
-        if args.review:
-            print(f"低置信度复核：改了 {sched.review_low_confidence(day)} 段")
-        if args.rule_check:
-            print(f"规则巡检：发现 {sched.inspect_rules(day)} 处冲突")
-        if args.match_goal:
-            print(f"目标匹配：更新了 {sched.match_goal(day)} 个时间块")
-        store.close()
+        day = day_of(time.time()) if raw == "today" else str(raw).strip()
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+            print(f"日期格式错误，应为 YYYY-MM-DD 或 today：{day}")
+            return 2
+        day_bounds(day)
+        store = Store()
+        try:
+            cmd_tag = "--review" if args.review else ("--rule-check" if args.rule_check else "--match-goal")
+            _check_no_running_daemon(store, cmd_tag)
+            sched = Scheduler(cfg, store)
+            if args.review:
+                print(f"低置信度复核：改了 {sched.review_low_confidence(day)} 段")
+            if args.rule_check:
+                print(f"规则巡检：发现 {sched.inspect_rules(day)} 处冲突")
+            if args.match_goal:
+                print(f"目标匹配：更新了 {sched.match_goal(day)} 个时间块")
+        except RuntimeError as exc:
+            print(str(exc))
+            return 1
+        finally:
+            store.close()
         return 0
 
     if args.reclassify:

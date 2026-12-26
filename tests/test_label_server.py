@@ -85,7 +85,11 @@ rules:
                     with self.assertRaises(ValueError):
                         golden.upsert_label(store, rs, day, st, et, "bad_cat", None, "", golden_path=gpath)
 
-                    # 批量导入导出文件（含勾选记住规则）
+                    # 批量导入导出文件（含勾选记住规则；连库模式下以本机 DB 真实进程为准）
+                    st_imp, et_imp = _ts(11, 0), _ts(11, 15)
+                    store.bulk_insert_samples([
+                        (_ts(11, 1), "MyCustom.exe", "审批单 - 工具", None, None, 0, 0, 1),
+                    ])
                     imp = t / "export.json"
                     usr_p = t / "user_rules.yaml"
                     rs_u = RuleSet(t / "rules.yaml", user_path=usr_p)
@@ -93,8 +97,8 @@ rules:
                         "day": day,
                         "items": [{
                             "date": day,
-                            "start_ts": st,
-                            "end_ts": et,
+                            "start_ts": st_imp,
+                            "end_ts": et_imp,
                             "expected_category": "shallow_work",
                             "expected_on_task": True,
                             "remember_rule": True,
@@ -399,6 +403,7 @@ rules:
                 patch.object(config, "REPORTS", reports_dir),
                 patch.object(config, "DATA", data_dir),
                 patch.object(config, "GOLDEN_PATH", t / "golden.json"),
+                patch.object(config, "USER_RULES_PATH", t / "user_rules.yaml"),
             ):
                 (reports_dir / f"{prev_day}.html").write_text("prev", encoding="utf-8")
                 (reports_dir / "weekly-2026-W47.html").write_text("wk", encoding="utf-8")
@@ -433,7 +438,144 @@ rules:
                     self.assertNotIn("<img src=", h_det)
                     self.assertNotIn('class="shot-cap"', h_det)
 
-                    # 改完分类后调用 POST /api/rerender 重渲染汇总（须带 Token，并拒绝非法日期 2026-99-99）
+                    # 改完分类后同步更新活动文案（不再出现「深度工作 · 看视频」矛盾）
+                    store.set_block_category(int(store.blocks(day)[0]["id"]), "deep_work")
+                    self.assertNotEqual(store.blocks(day)[0]["activity"], "看视频")
+                    self.assertIn("深度工作", store.blocks(day)[0]["activity"])
+
+                    # 按天派生 HMAC 作用域令牌校验：2026-11-20 令牌可访问当天，跨日访问 2026-11-21 返回 403
+                    from focuspet.label_server import get_day_token
+                    day_tok = get_day_token(store, day)
+                    self.assertIn(day_tok, h0)
+                    self.assertNotIn(srv.token, h0)  # 主密钥绝不直接暴露进日报 HTML
+
+                    with urllib.request.urlopen(urllib.request.Request(
+                        f"http://127.0.0.1:{srv.port}/api/golden?day={day}",
+                        headers={"X-FocusPet-Token": day_tok},
+                    ), timeout=3) as resp_ok:
+                        self.assertEqual(resp_ok.status, 200)
+
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_scope:
+                        urllib.request.urlopen(urllib.request.Request(
+                            f"http://127.0.0.1:{srv.port}/api/golden?day=2026-11-21",
+                            headers={"X-FocusPet-Token": day_tok},
+                        ), timeout=3)
+                    self.assertEqual(ctx_scope.exception.code, 403)
+
+                    # 真撤销（revert_to_orig=True）：还原 DB 分类和活动，且清空 golden 校准不虚增计数
+                    rev_body = json.dumps({
+                        "date": day, "start_ts": st, "end_ts": et,
+                        "expected_category": "",
+                        "revert_to_orig": True,
+                        "orig_category": "entertainment",
+                        "orig_activity": "看视频",
+                    }).encode("utf-8")
+                    with urllib.request.urlopen(urllib.request.Request(
+                        f"http://127.0.0.1:{srv.port}/api/golden",
+                        data=rev_body, method="POST",
+                        headers={"Content-Type": "application/json", "X-FocusPet-Token": day_tok},
+                    ), timeout=3) as resp_rev:
+                        r_rev = json.loads(resp_rev.read().decode("utf-8"))
+                        self.assertTrue(r_rev.get("reverted"))
+                        self.assertTrue(r_rev.get("db_updated"))
+                    self.assertEqual(store.blocks(day)[0]["category"], "entertainment")
+                    self.assertEqual(store.blocks(day)[0]["activity"], "看视频")
+
+                    # P1-7：撤销原判为 unknown 的块也能真实还原 DB；且只校准符合当时目标（on_task）也能同步落库
+                    st_u, et_u = _ts(11, 0), _ts(11, 20)
+                    store.replace_blocks(day, [
+                        {"start_ts": st, "end_ts": et, "category": "entertainment",
+                         "activity": "看视频", "on_task": 0, "confidence": 0.9},
+                        {"start_ts": st_u, "end_ts": et_u, "category": "unknown",
+                         "activity": "未识别", "on_task": None, "confidence": 0.3},
+                    ])
+                    # 先改为 learning（记住原分类 unknown），重渲染后页面仍记住 data-orig-cat="unknown"
+                    cal_u = json.dumps({
+                        "date": day, "start_ts": st_u, "end_ts": et_u,
+                        "expected_category": "learning", "apply_to_db": True,
+                        "meta": {"orig_category": "unknown", "orig_activity": "未识别"},
+                    }).encode("utf-8")
+                    with urllib.request.urlopen(urllib.request.Request(
+                        f"http://127.0.0.1:{srv.port}/api/golden",
+                        data=cal_u, method="POST",
+                        headers={"Content-Type": "application/json", "X-FocusPet-Token": day_tok},
+                    ), timeout=3) as resp_cu:
+                        self.assertTrue(json.loads(resp_cu.read().decode("utf-8")).get("db_updated"))
+                    p_mid = render.render_day(cfg, store, day, open_browser=False, ruleset=rs)
+                    self.assertIn('data-orig-cat="unknown"', p_mid.read_text(encoding="utf-8"))
+
+                    # 再撤销回 unknown
+                    rev_u = json.dumps({
+                        "date": day, "start_ts": st_u, "end_ts": et_u,
+                        "expected_category": "", "revert_to_orig": True,
+                        "orig_category": "unknown", "orig_activity": "未识别",
+                    }).encode("utf-8")
+                    with urllib.request.urlopen(urllib.request.Request(
+                        f"http://127.0.0.1:{srv.port}/api/golden",
+                        data=rev_u, method="POST",
+                        headers={"Content-Type": "application/json", "X-FocusPet-Token": day_tok},
+                    ), timeout=3) as resp_ru:
+                        self.assertTrue(json.loads(resp_ru.read().decode("utf-8")).get("db_updated"))
+                    self.assertEqual(store.block_by_range(day, st_u, et_u)["category"], "unknown")
+
+                    # P1-8：只改「符合当时目标」不改分类也能同步更新 DB on_task
+                    ot_only = json.dumps({
+                        "date": day, "start_ts": st, "end_ts": et,
+                        "expected_category": "", "expected_on_task": True, "apply_to_db": True,
+                    }).encode("utf-8")
+                    with urllib.request.urlopen(urllib.request.Request(
+                        f"http://127.0.0.1:{srv.port}/api/golden",
+                        data=ot_only, method="POST",
+                        headers={"Content-Type": "application/json", "X-FocusPet-Token": day_tok},
+                    ), timeout=3) as resp_ot:
+                        self.assertTrue(json.loads(resp_ot.read().decode("utf-8")).get("db_updated"))
+                    self.assertEqual(store.block_by_range(day, st, et)["on_task"], 1)
+
+                    # P1-6：日级令牌禁止跨日时间戳（返回 400）及用伪造 meta.dominant_proc 写全局规则
+                    bad_ts = json.dumps({
+                        "date": day, "start_ts": st + 86400, "end_ts": et + 86400,
+                        "expected_category": "deep_work",
+                    }).encode("utf-8")
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_ts:
+                        urllib.request.urlopen(urllib.request.Request(
+                            f"http://127.0.0.1:{srv.port}/api/golden",
+                            data=bad_ts, method="POST",
+                            headers={"Content-Type": "application/json", "X-FocusPet-Token": day_tok},
+                        ), timeout=3)
+                    self.assertEqual(ctx_ts.exception.code, 400)
+
+                    fake_rule = json.dumps({
+                        "date": day, "start_ts": st_u, "end_ts": et_u,
+                        "expected_category": "deep_work", "remember_rule": True,
+                        "meta": {"dominant_proc": "FakeEvil.exe", "dominant_title": "伪造进程"},
+                    }).encode("utf-8")
+                    with urllib.request.urlopen(urllib.request.Request(
+                        f"http://127.0.0.1:{srv.port}/api/golden",
+                        data=fake_rule, method="POST",
+                        headers={"Content-Type": "application/json", "X-FocusPet-Token": day_tok},
+                    ), timeout=3) as resp_fr:
+                        self.assertFalse(json.loads(resp_fr.read().decode("utf-8")).get("rule_saved"))
+
+                    # 敏感段拒绝校准（返回 400），且日报不渲染敏感段校准区
+                    st_s, et_s = _ts(12, 0), _ts(12, 10)
+                    store.insert_analysis("sens", [{
+                        "start_ts": st_s, "end_ts": et_s, "category": "unknown",
+                        "activity": "敏感窗口（不记录细节）", "on_task": None, "confidence": 1.0,
+                        "evidence": "敏感", "source": "sensitive",
+                    }])
+                    sens_body = json.dumps({
+                        "date": day, "start_ts": st_s, "end_ts": et_s,
+                        "expected_category": "deep_work",
+                    }).encode("utf-8")
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_sens:
+                        urllib.request.urlopen(urllib.request.Request(
+                            f"http://127.0.0.1:{srv.port}/api/golden",
+                            data=sens_body, method="POST",
+                            headers={"Content-Type": "application/json", "X-FocusPet-Token": day_tok},
+                        ), timeout=3)
+                    self.assertEqual(ctx_sens.exception.code, 400)
+
+                    # 再次改回 deep_work 并调用 POST /api/rerender 重渲染汇总（拒绝非法日期 2026-99-99）
                     store.set_block_category(int(store.blocks(day)[0]["id"]), "deep_work")
                     with self.assertRaises(urllib.error.HTTPError) as ctx_bad_day:
                         urllib.request.urlopen(urllib.request.Request(
@@ -444,11 +586,15 @@ rules:
                         ), timeout=3)
                     self.assertEqual(ctx_bad_day.exception.code, 400)
 
+                    # render_day 入口拒绝路径穿越参数
+                    with self.assertRaises(ValueError):
+                        render.render_day(cfg, store, day, open_browser=False, out_name="../evil.html")
+
                     req = urllib.request.Request(
                         f"http://127.0.0.1:{srv.port}/api/rerender",
                         data=json.dumps({"day": day}).encode("utf-8"),
                         method="POST",
-                        headers={"Content-Type": "application/json", "X-FocusPet-Token": srv.token},
+                        headers={"Content-Type": "application/json", "X-FocusPet-Token": day_tok},
                     )
                     with urllib.request.urlopen(req, timeout=3) as resp:
                         res = json.loads(resp.read().decode("utf-8"))
@@ -457,7 +603,7 @@ rules:
                     self.assertIn("深度工作", rerendered)
                     self.assertIn("40 分钟", rerendered)
 
-                    # 周/月报支持 as_of 与未声明目标口径（不把未统计当 0 分钟）
+                    # 周/月报支持 as_of、未声明目标口径与 31 天月报刻度不碰撞（30 号隐藏、31 号显示）
                     from datetime import date as _date
                     from focuspet.report import summary
                     store.replace_blocks("2026-10-15", [{
@@ -465,10 +611,269 @@ rules:
                         "end_ts": int(datetime(2026, 10, 15, 10, 0).timestamp()),
                         "category": "deep_work", "activity": "写代码", "on_task": None, "confidence": 0.9,
                     }])
-                    mp = summary.render_period(cfg, store, "monthly", today=_date(2026, 10, 20), open_browser=False)
+                    mp = summary.render_period(cfg, store, "monthly", today=_date(2026, 10, 31), open_browser=False)
                     mh = mp.read_text(encoding="utf-8")
                     self.assertIn("未统计", mh)
                     self.assertIn("10-15", mh)
+                    # 10 月有 31 天：第 30 天不应打 data-show-lbl="1"，第 31 天应显示
+                    self.assertNotIn('data-show-lbl="1" role="img" title="10-30', mh)
+                    self.assertIn('data-show-lbl="1" role="img" title="10-31', mh)
+
+                    # 严格当日边界：次日 +10s（原 ±60s 容差内）必须返回 400
+                    from focuspet.capture.store import day_bounds
+                    _, d_end = day_bounds(day)
+                    cross_sec = json.dumps({
+                        "date": day, "start_ts": d_end - 20, "end_ts": d_end + 10,
+                        "expected_category": "deep_work",
+                    }).encode("utf-8")
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_xday:
+                        urllib.request.urlopen(urllib.request.Request(
+                            f"http://127.0.0.1:{srv.port}/api/golden",
+                            data=cross_sec, method="POST",
+                            headers={"Content-Type": "application/json", "X-FocusPet-Token": day_tok},
+                        ), timeout=3)
+                    self.assertEqual(ctx_xday.exception.code, 400)
+
+                    # POST /api/rerender 跨日令牌必须返回 403
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_rr_xday:
+                        urllib.request.urlopen(urllib.request.Request(
+                            f"http://127.0.0.1:{srv.port}/api/rerender",
+                            data=json.dumps({"day": "2026-11-21"}).encode("utf-8"),
+                            method="POST",
+                            headers={"Content-Type": "application/json", "X-FocusPet-Token": day_tok},
+                        ), timeout=3)
+                    self.assertEqual(ctx_rr_xday.exception.code, 403)
+
+                    # 仅保存偏好（apply_to_db=False, remember_rule=False）也必须打 is_protected=True
+                    st_p, et_p = _ts(13, 0), _ts(13, 20)
+                    pref_only = json.dumps({
+                        "date": day, "start_ts": st_p, "end_ts": et_p,
+                        "expected_category": "learning", "apply_to_db": False, "remember_rule": False,
+                    }).encode("utf-8")
+                    with urllib.request.urlopen(urllib.request.Request(
+                        f"http://127.0.0.1:{srv.port}/api/golden",
+                        data=pref_only, method="POST",
+                        headers={"Content-Type": "application/json", "X-FocusPet-Token": day_tok},
+                    ), timeout=3) as resp_po:
+                        self.assertTrue(json.loads(resp_po.read().decode("utf-8"))["ok"])
+                    g_saved = json.loads((t / "golden.json").read_text(encoding="utf-8"))
+                    po_item = next(x for x in g_saved["items"] if x["start_ts"] == st_p)
+                    self.assertTrue(po_item["is_protected"])
+
+                    # revert_to_orig 过滤恶意 orig_activity="敏感窗口：伪造"，且权威原值来自 golden.json
+                    bad_rev = json.dumps({
+                        "date": day, "start_ts": st, "end_ts": et,
+                        "expected_category": "", "revert_to_orig": True,
+                        "orig_category": "entertainment", "orig_activity": "敏感窗口：伪造",
+                    }).encode("utf-8")
+                    with urllib.request.urlopen(urllib.request.Request(
+                        f"http://127.0.0.1:{srv.port}/api/golden",
+                        data=bad_rev, method="POST",
+                        headers={"Content-Type": "application/json", "X-FocusPet-Token": day_tok},
+                    ), timeout=3) as resp_br:
+                        self.assertTrue(json.loads(resp_br.read().decode("utf-8"))["ok"])
+                    self.assertNotIn("敏感窗口", store.block_by_range(day, st, et)["activity"])
+
+                    # R6：权威原值校验——先校准 unknown->learning 后，伪造 orig_category="deep_work" 撤销，
+                    # 仍必须还原为 golden.json 记录的真实 orig_category="unknown" 且解除 is_protected
+                    cal_auth = json.dumps({
+                        "date": day, "start_ts": st_u, "end_ts": et_u,
+                        "expected_category": "learning", "apply_to_db": True,
+                        "meta": {"orig_category": "unknown", "orig_activity": "未识别"},
+                    }).encode("utf-8")
+                    with urllib.request.urlopen(urllib.request.Request(
+                        f"http://127.0.0.1:{srv.port}/api/golden",
+                        data=cal_auth, method="POST",
+                        headers={"Content-Type": "application/json", "X-FocusPet-Token": day_tok},
+                    ), timeout=3) as resp_ca:
+                        self.assertTrue(json.loads(resp_ca.read().decode("utf-8"))["ok"])
+                    forged_rev = json.dumps({
+                        "date": day, "start_ts": st_u, "end_ts": et_u,
+                        "expected_category": "", "revert_to_orig": True,
+                        "orig_category": "deep_work", "orig_activity": "伪造工作",
+                    }).encode("utf-8")
+                    with urllib.request.urlopen(urllib.request.Request(
+                        f"http://127.0.0.1:{srv.port}/api/golden",
+                        data=forged_rev, method="POST",
+                        headers={"Content-Type": "application/json", "X-FocusPet-Token": day_tok},
+                    ), timeout=3) as resp_frv:
+                        self.assertTrue(json.loads(resp_frv.read().decode("utf-8")).get("db_updated"))
+                    self.assertEqual(store.block_by_range(day, st_u, et_u)["category"], "unknown")
+                    raw_after = golden.get_raw_item(day, st_u, et_u, golden_path=t / "golden.json")
+                    self.assertFalse(raw_after.get("is_protected"))
+
+                    # R6：日级令牌对多用途浏览器（msedge.exe）传空 rule_keyword 未显式确认时拒绝写入全局规则
+                    store.bulk_insert_samples([
+                        (st_u + 10, "msedge.exe", "视频页面 - Bilibili", None, None, 0, 0, 1),
+                    ])
+                    empty_kw_browser = json.dumps({
+                        "date": day, "start_ts": st_u, "end_ts": et_u,
+                        "expected_category": "entertainment", "remember_rule": True,
+                        "rule_keyword": "", "rule_exempt": True,
+                    }).encode("utf-8")
+                    with urllib.request.urlopen(urllib.request.Request(
+                        f"http://127.0.0.1:{srv.port}/api/golden",
+                        data=empty_kw_browser, method="POST",
+                        headers={"Content-Type": "application/json", "X-FocusPet-Token": day_tok},
+                    ), timeout=3) as resp_ek:
+                        self.assertFalse(json.loads(resp_ek.read().decode("utf-8")).get("rule_saved"))
+
+                    # 桌面端首次 Corrections.apply 写入 golden.json 时保留原分类 orig_category（非改后分类）
+                    st_c, et_c = _ts(15, 0), _ts(15, 25)
+                    store.replace_blocks(day, [
+                        dict(b) for b in store.blocks(day)
+                    ] + [{
+                        "start_ts": st_c, "end_ts": et_c, "category": "unknown",
+                        "activity": "未识别", "on_task": None, "confidence": 0.3,
+                    }])
+                    bid_c = int(store.block_by_range(day, st_c, et_c)["id"])
+                    from focuspet.judge.learn import Corrections
+                    Corrections(store).apply(
+                        bid_c, "learning", make_rule=False, save_golden=True,
+                        ruleset=rs, golden_path=t / "golden.json", day=day, block_range=(st_c, et_c),
+                    )
+                    dl_c = golden.day_labels(day, golden_path=t / "golden.json")[f"{st_c}-{et_c}"]
+                    self.assertEqual(dl_c["orig_category"], "unknown")
+                    self.assertEqual(dl_c["expected_category"], "learning")
+
+                    # import_labels 跳过敏感段/跨日项，标记 is_protected=True，且不盲信伪造 meta.dominant_proc
+                    imp_file = t / "imp.json"
+                    imp_file.write_text(json.dumps({"items": [
+                        {"date": day, "start_ts": st_s, "end_ts": et_s, "expected_category": "deep_work"},
+                        {"date": day, "start_ts": d_end - 10, "end_ts": d_end + 30, "expected_category": "deep_work"},
+                        {"date": day, "start_ts": st_c, "end_ts": et_c, "expected_category": "deep_work",
+                         "remember_rule": True, "meta": {"dominant_proc": "ForgedEvil.exe", "dominant_title": "bad"}},
+                    ]}), encoding="utf-8")
+                    imp_res = golden.import_labels(store, rs, imp_file, golden_path=t / "golden_imp.json")
+                    self.assertEqual(imp_res["imported"], 1)
+                    self.assertEqual(imp_res["rules_saved"], 0)
+                    imp_saved = json.loads((t / "golden_imp.json").read_text(encoding="utf-8"))["items"][0]
+                    self.assertTrue(imp_saved["is_protected"])
+
+                    # R6 收口回归 1：未认证或伪造 Token 的 POST 在解析正文/检查 Content-Type 前直接返 401
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_unauth:
+                        urllib.request.urlopen(urllib.request.Request(
+                            f"http://127.0.0.1:{srv.port}/api/golden",
+                            data=b"not-json-body", method="POST",
+                            headers={"Content-Type": "text/plain", "X-FocusPet-Token": "d1_2026-11-20_forged"},
+                        ), timeout=3)
+                    self.assertEqual(ctx_unauth.exception.code, 401)
+
+                    # R6 收口回归 2：首次 HTTP 校准伪造 meta.orig_category 不得污染权威原值（以 DB 真值为准）
+                    st_f, et_f = _ts(16, 0), _ts(16, 20)
+                    store.replace_blocks(day, [
+                        dict(b) for b in store.blocks(day)
+                    ] + [{
+                        "start_ts": st_f, "end_ts": et_f, "category": "entertainment",
+                        "activity": "刷短视频", "on_task": 0, "confidence": 0.9,
+                    }])
+                    forged_meta_cal = json.dumps({
+                        "date": day, "start_ts": st_f, "end_ts": et_f,
+                        "expected_category": "learning", "apply_to_db": True,
+                        "meta": {"orig_category": "deep_work", "orig_activity": "伪造深度工作"},
+                    }).encode("utf-8")
+                    with urllib.request.urlopen(urllib.request.Request(
+                        f"http://127.0.0.1:{srv.port}/api/golden",
+                        data=forged_meta_cal, method="POST",
+                        headers={"Content-Type": "application/json", "X-FocusPet-Token": day_tok},
+                    ), timeout=3) as resp_fm:
+                        self.assertTrue(json.loads(resp_fm.read().decode("utf-8"))["ok"])
+                    raw_fm = golden.get_raw_item(day, st_f, et_f, golden_path=t / "golden.json")
+                    self.assertEqual(raw_fm["orig_category"], "entertainment")
+                    self.assertEqual(raw_fm["orig_activity"], "刷短视频")
+
+                    # R6 收口回归 3：日级令牌即便携带 confirm_whole_app=True 也严禁写多用途浏览器空关键词规则
+                    confirm_bypass = json.dumps({
+                        "date": day, "start_ts": st_u, "end_ts": et_u,
+                        "expected_category": "entertainment", "remember_rule": True,
+                        "rule_keyword": "", "confirm_whole_app": True,
+                    }).encode("utf-8")
+                    with urllib.request.urlopen(urllib.request.Request(
+                        f"http://127.0.0.1:{srv.port}/api/golden",
+                        data=confirm_bypass, method="POST",
+                        headers={"Content-Type": "application/json", "X-FocusPet-Token": day_tok},
+                    ), timeout=3) as resp_cb:
+                        self.assertFalse(json.loads(resp_cb.read().decode("utf-8")).get("rule_saved"))
+
+                    # R6 收口回归 4：批量 POST 返回 item_db_updated 逐项布尔列表
+                    batch_body = json.dumps({"items": [
+                        {"date": day, "start_ts": st_f, "end_ts": et_f,
+                         "expected_category": "deep_work", "apply_to_db": True},
+                        {"date": day, "start_ts": _ts(16, 30), "end_ts": _ts(16, 40),
+                         "expected_category": "learning", "apply_to_db": True},
+                    ]}).encode("utf-8")
+                    with urllib.request.urlopen(urllib.request.Request(
+                        f"http://127.0.0.1:{srv.port}/api/golden",
+                        data=batch_body, method="POST",
+                        headers={"Content-Type": "application/json", "X-FocusPet-Token": day_tok},
+                    ), timeout=3) as resp_b:
+                        rb = json.loads(resp_b.read().decode("utf-8"))
+                        self.assertEqual(rb.get("item_db_updated"), [True, False])
+
+                    # R6 收口回归 5：_archive_shot 刷新归档图 mtime（老图归档不立删）+ detach_golden_shot_ref 清理日报引用
+                    import os
+                    import time as _time
+                    old_shot = data_dir / "shots" / day / "old_src.jpg"
+                    old_shot.parent.mkdir(parents=True, exist_ok=True)
+                    old_shot.write_bytes(b"\xff\xd8\xff\xe0" + b"1" * 16)
+                    old_t = _time.time() - 30 * 86400
+                    os.utime(old_shot, (old_t, old_t))
+                    arch_item = {"date": day, "start_ts": st_f, "end_ts": et_f, "shot_ref": f"shots/{day}/old_src.jpg"}
+                    self.assertTrue(golden._archive_shot(arch_item))
+                    arch_rel = arch_item["shot_ref"]
+                    arch_abs = data_dir / arch_rel
+                    self.assertTrue(arch_abs.exists())
+                    self.assertGreater(_time.time() - arch_abs.stat().st_mtime, -5)
+                    self.assertLess(_time.time() - arch_abs.stat().st_mtime, 60)
+
+                    rep_html = reports_dir / f"{day}.html"
+                    rep_html.write_text(
+                        f'<div><img src="../{arch_rel}" alt="x"><p class="shot-cap">图注</p></div>',
+                        encoding="utf-8",
+                    )
+                    self.assertEqual(maintenance.detach_golden_shot_ref(arch_abs.name), 1)
+                    rep_after = rep_html.read_text(encoding="utf-8")
+                    self.assertNotIn(arch_abs.name, rep_after)
+                    self.assertNotIn("shot-cap", rep_after)
+                    self.assertIn("截图已按保留策略清理", rep_after)
+
+                    # R7 收口回归：清空校准删归档图时自动断开旧日报引用 + 批量矛盾撤销仍解除 is_protected
+                    st_r7, et_r7 = _ts(17, 0), _ts(17, 20)
+                    store.replace_blocks(day, [
+                        dict(b) for b in store.blocks(day)
+                    ] + [{
+                        "start_ts": st_r7, "end_ts": et_r7, "category": "unknown",
+                        "activity": "未识别", "on_task": None, "confidence": 0.3,
+                    }])
+                    g_r7 = t / "golden_r7.json"
+                    res_r7 = golden.upsert_label(
+                        store, rs, day, st_r7, et_r7, "learning", True, "带图备注",
+                        golden_path=g_r7, meta={"shot_ref": f"shots/{day}/old_src.jpg"}, is_protected=True,
+                    )
+                    self.assertTrue(res_r7["shot_archived"])
+                    raw_r7 = golden.get_raw_item(day, st_r7, et_r7, golden_path=g_r7)
+                    arch_name_r7 = Path(raw_r7["shot_ref"]).name
+                    rep_html.write_text(
+                        f'<div><img src="../golden_shots/{arch_name_r7}" alt="x"><p class="shot-cap">旧归档图</p></div>',
+                        encoding="utf-8",
+                    )
+                    # 批量撤销即便混带 apply_to_db=True 和非空 note，仍须彻底清除并断开旧日报引用
+                    golden.upsert_labels_batch(
+                        store, rs, [{
+                            "date": day, "start_ts": st_r7, "end_ts": et_r7,
+                            "expected_category": "deep_work", "note": "残留备注",
+                            "apply_to_db": True, "remember_rule": True, "revert_to_orig": True,
+                        }],
+                        golden_path=g_r7,
+                    )
+                    self.assertFalse((data_dir / "golden_shots" / arch_name_r7).exists())
+                    self.assertNotIn(arch_name_r7, rep_html.read_text(encoding="utf-8"))
+                    raw_r7_after = golden.get_raw_item(day, st_r7, et_r7, golden_path=g_r7)
+                    self.assertFalse(raw_r7_after.get("is_protected"))
+                    self.assertEqual(raw_r7_after.get("expected_category"), "")
+                    # 日报前端校准脚本含 fetchApi 状态码保留与 400 降级分支（告别 fetchJson 抛错死代码）
+                    self.assertIn("function fetchApi(", h0)
+                    self.assertIn("resp.status !== 400", h0)
                 finally:
                     srv.stop()
                     store.close()

@@ -25,18 +25,22 @@ ALLOWED = {
     "life": _BASE | {"entertainment", "aimless", "life"},
 }
 
+_WORK_WORDS = ("开发", "编程", "写代码", "代码", "重构", "调试", "项目", "工作",
+               "设计", "文档", "报告", "方案", "需求", "修bug", "修复")
 _STUDY_WORDS = ("课程", "网课", "教程", "讲座", "复习", "考试", "学习",
                 "论文", "视频课", "刷题", "作业", "看书")
 _LEISURE_WORDS = ("放松", "休息", "追剧", "游戏", "娱乐", "看片", "听歌")
 
 
 def guess(text: str) -> str:
-    """从目标文字猜类型；猜不出返回 auto。"""
+    """从目标文字猜类型；学习/工作语境优先于休闲词（如「游戏开发」归工作），猜不出返回 auto。"""
     t = (text or "").lower()
-    if any(w in t for w in _LEISURE_WORDS):
-        return "leisure"
     if any(w in t for w in _STUDY_WORDS):
         return "study"
+    if any(w in t for w in _WORK_WORDS):
+        return "work"
+    if any(w in t for w in _LEISURE_WORDS):
+        return "leisure"
     return "auto"
 
 

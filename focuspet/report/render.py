@@ -21,7 +21,7 @@ from string import Template
 from .. import config
 from ..analyze import aggregate, golden
 from ..capture.store import day_of
-from ..label_server import TOKEN_HEADER, get_label_token
+from ..label_server import TOKEN_HEADER, _valid_day, get_day_token
 from ..log import get
 
 log = get("report")
@@ -181,7 +181,8 @@ def _attach_dom_procs(blocks: list[dict], samples: list) -> None:
                 continue
             p = (r["proc"] or "").strip()
             counts[p] = counts.get(p, 0) + 1
-            t = "" if r["sensitive"] else (r["title"] or "").strip()[:60]
+            raw_t = (r["title"] or "").strip()
+            t = "" if (r["sensitive"] or raw_t == "<sensitive>") else raw_t[:60]
             titles[(p, t)] = titles.get((p, t), 0) + 1
         b["dom_proc"] = max(counts, key=counts.get) if counts else ""
         if b["dom_proc"]:
@@ -199,15 +200,25 @@ def collect(store, day: str) -> dict:
     poll = int(store.kv_get("poll_sec", 5) or 5)
     idle_min = _idle_minutes(store, day, poll)
 
-    m = aggregate.metrics(blocks, idle_min)
+    goal = store.goal_of_day(day)
+    m = aggregate.metrics(blocks, idle_min, has_goal=(goal is not None))
     prev_day = day_of(start - 86400)
     prev_blocks = [dict(b) for b in store.blocks(prev_day)]
-    prev_focus = aggregate.metrics(prev_blocks)["focus_minutes"] if prev_blocks else None
+    prev_goal = store.goal_of_day(prev_day)
+    prev_m = aggregate.metrics(prev_blocks, has_goal=(prev_goal is not None)) if prev_blocks else None
+    prev_focus = (
+        prev_m["focus_minutes"]
+        if (prev_m is not None and prev_m.get("goal_tracked"))
+        else None
+    )
 
     recovery, alert_count = _recovery(store, day)
-    longest = max((int(b["end_ts"]) - int(b["start_ts"]) for b in blocks
-                   if b["category"] == "deep_work"), default=0)
-    goal = store.goal_of_day(day)
+    if m.get("goal_tracked", True):
+        longest = max((int(b["end_ts"]) - int(b["start_ts"]) for b in blocks
+                       if b["category"] == "deep_work" and b.get("on_task")), default=0)
+    else:
+        longest = max((int(b["end_ts"]) - int(b["start_ts"]) for b in blocks
+                       if b["category"] == "deep_work"), default=0)
 
     return {
         "day": day, "start": start, "end": end,
@@ -240,8 +251,9 @@ def _cards(d: dict) -> str:
     items = [
         focus_card,
         (cons_cls, aggregate.fmt_duration(m["consumption_minutes"]), "消耗时长", "娱乐 + 无目的浏览"),
-        ("", ratio, "有效比", "生产性 ÷ 在电脑前"),
-        ("", longest_val, "最长专注", "今日单段深度工作"),
+        ("", ratio, "有效比", "工作与学习 ÷ 在电脑前"),
+        ("", longest_val, "最长专注" if m.get("goal_tracked", True) else "最长深度工作",
+         "今日单段任务内专注" if m.get("goal_tracked", True) else "今日单段深度工作"),
         ("", f"{m['switches']} 次", "切换次数", f"约每小时 {per_hour:.1f} 次"),
     ]
     return "\n".join(
@@ -358,7 +370,7 @@ def _label_box(saved: dict | None, dom_proc: str = "", dom_title: str = "",
             f' aria-pressed="{"true" if active else "false"}">'
             f'{aggregate.label(cat)}</button>'
         )
-    cat_btns.append('<button type="button" class="lbl-btn clear" data-val="">清除</button>')
+    cat_btns.append('<button type="button" class="lbl-btn clear" data-val="">清除分类</button>')
     cat_btns.append('<button type="button" class="lbl-btn lbl-undo hidden">撤销</button>')
 
     ot_opts = [("true", "是", exp_ot is True), ("false", "否", exp_ot is False), ("null", "不标", exp_ot is None)]
@@ -377,15 +389,19 @@ def _label_box(saved: dict | None, dom_proc: str = "", dom_title: str = "",
         + '</div>'
         '<div class="lbl-row"><span class="lbl-cap">符合当时目标：</span>'
         + "".join(ot_btns)
-        + '<label class="lbl-chk"><input type="checkbox" class="lbl-rule"> 记住规则</label>'
-        + '<label class="lbl-chk"><input type="checkbox" class="lbl-exempt"> 免提醒</label>'
         + '</div>'
+        '<div class="lbl-row"><span class="lbl-cap">规则选项：</span>'
+        '<label class="lbl-chk"><input type="checkbox" class="lbl-rule"> 记住为本机规则</label>'
+        '<label class="lbl-chk"><input type="checkbox" class="lbl-exempt"> 同类免提醒</label>'
+        '</div>'
         '<div class="lbl-row lbl-kw-row hidden"><span class="lbl-cap">匹配关键词：</span>'
-        + f'<input class="lbl-kw" type="text" value="{_esc(default_kw)}" placeholder="留空则匹配整款软件">'
+        + f'<input class="lbl-kw" type="text" aria-label="规则匹配关键词" value="{_esc(default_kw)}" placeholder="留空则匹配整款软件">'
+        + '<button type="button" class="lbl-save-btn lbl-kw-save">保存</button>'
         + f'<span class="lbl-proc-hint">{proc_hint}</span>'
         + '</div>'
-        '<div class="lbl-row">'
-        + f'<input class="lbl-note" type="text" value="{_esc(note)}" placeholder="备注（可选，回车保存）">'
+        '<div class="lbl-row"><span class="lbl-cap">备注：</span>'
+        + f'<input class="lbl-note" type="text" aria-label="本段校准备注" value="{_esc(note)}" placeholder="可选，回车或点保存">'
+        '<button type="button" class="lbl-save-btn lbl-note-save">保存</button>'
         '<span class="lbl-msg" aria-live="polite"></span></div></div>'
     )
 
@@ -404,7 +420,7 @@ def _blocks(d: dict, existing: dict[str, dict] | None = None,
                 f'<i class="sw" style="background:{aggregate.color("gap")}"></i>'
                 '<span class="what"><b>未采集</b><span>这段时间没有数据（空闲或程序未运行）</span></span>'
                 f'<span class="d">{aggregate.fmt_duration((b["end_ts"] - b["start_ts"]) / 60)}</span>'
-                '<span></span></div>')
+                '<span class="gap-dash" aria-hidden="true">—</span></div>')
             continue
 
         ev_text = _evidence(b, d["analyses"])
@@ -412,12 +428,33 @@ def _blocks(d: dict, existing: dict[str, dict] | None = None,
         key = f"{int(b['start_ts'])}-{int(b['end_ts'])}"
         saved = existing.get(key)
 
-        shot_ref = b.get("shot_ref")
-        if (not shot_ref or not (Path(config.DATA) / shot_ref).exists()) and saved:
+        is_sens_blk = (
+            "敏感窗口" in str(b.get("activity") or "")
+            or any(
+                int(a["start_ts"]) < int(b["end_ts"])
+                and int(a["end_ts"]) > int(b["start_ts"])
+                and (
+                    (("source" in a.keys() and a["source"] == "sensitive"))
+                    or "敏感窗口" in str(a["activity"] or "")
+                )
+                for a in d["analyses"]
+            )
+        )
+
+        from ..analyze.vlm import safe_data_image_path
+
+        shot_ref = None if is_sens_blk else b.get("shot_ref")
+        safe_path = safe_data_image_path(shot_ref) if shot_ref else None
+        if not is_sens_blk and safe_path is None and saved:
             archived_ref = (saved.get("shot_ref") or "").strip()
-            if archived_ref and (Path(config.DATA) / archived_ref).exists():
+            archived_safe = safe_data_image_path(archived_ref) if archived_ref else None
+            if archived_safe is not None:
                 shot_ref = archived_ref
-        if shot_ref and (Path(config.DATA) / shot_ref).exists():
+                safe_path = archived_safe
+        if is_sens_blk:
+            img = '<div class="none">敏感窗口只记录时间，不保留截图</div>'
+            has_shot = False
+        elif shot_ref and safe_path is not None:
             cap = ""
             shot_proc = (b.get("shot_proc") or "").strip()
             dom_proc = (b.get("dom_proc") or "").strip()
@@ -436,17 +473,31 @@ def _blocks(d: dict, existing: dict[str, dict] | None = None,
                 ts_txt = f'截图 {_hm(b["shot_ts"])} · ' if b.get("shot_ts") else "截图 · "
                 cap = (f'<p class="shot-cap">'
                        f'{ts_txt}{_esc(shot_proc or "未知窗口")}{warn}</p>')
-            img = f'<img src="../{_esc(shot_ref)}" alt="证据截图" loading="lazy" tabindex="0">{cap}'
+            rel_img = safe_path.relative_to(Path(config.DATA).resolve()).as_posix()
+            img = (
+                f'<img src="../{_esc(rel_img)}" alt="证据截图" loading="lazy"'
+                f' tabindex="0" role="button" aria-label="点击放大查看证据截图">{cap}'
+            )
+            has_shot = True
         elif shot_ref:
             img = '<div class="none">截图已按保留策略清理</div>'
+            has_shot = False
         else:
             img = '<div class="none">这一段没有留下截图</div>'
+            has_shot = False
 
         exp_cat = (saved.get("expected_category") or "").strip() if saved else ""
         tag_html = ""
         lbl_box = ""
-        attrs = f' data-cat="{_esc(cat)}" data-orig-cat="{_esc(cat)}"'
-        if enable_labeling:
+        cur_act = b.get("activity") or ""
+        # 复用上方统一的 is_sens_blk，确保禁挂图与禁校准单一事实来源一致
+        # 若此前校准并刷新过，优先从 saved 读取首次改写前的真实原分类与原活动，确保刷新后仍可真撤销
+        orig_cat = (saved.get("orig_category") or "").strip() if saved else ""
+        orig_cat = orig_cat or cat
+        orig_act = (saved.get("orig_activity") or "").strip() if saved else ""
+        orig_act = orig_act or cur_act
+        attrs = f' data-cat="{_esc(cat)}" data-orig-cat="{_esc(orig_cat)}" data-orig-act="{_esc(orig_act)}"'
+        if enable_labeling and not is_sens_blk:
             tag_cls = " show" if exp_cat else ""
             tag_txt = f"已校准·{aggregate.label(exp_cat)}" if exp_cat else ""
             tag_html = f'<em class="lbl-tag{tag_cls}">{_esc(tag_txt)}</em>'
@@ -458,16 +509,29 @@ def _blocks(d: dict, existing: dict[str, dict] | None = None,
             attrs = (
                 f' data-day="{_esc(day)}" data-start="{int(b["start_ts"])}"'
                 f' data-end="{int(b["end_ts"])}" data-cat="{_esc(cat)}"'
-                f' data-orig-cat="{_esc(cat)}"'
-                f' data-act="{_esc(b.get("activity") or "")}" data-conf="{conf_val:.2f}"'
+                f' data-orig-cat="{_esc(orig_cat)}" data-orig-act="{_esc(orig_act)}"'
+                f' data-act="{_esc(cur_act)}" data-conf="{conf_val:.2f}"'
                 f' data-proc="{_esc(dom_proc)}" data-title="{_esc(dom_title)}" data-vol="{is_vol}"'
             )
 
-        ev_body = (
-            '<div class="ev">'
-            f'<div><p>{_esc(ev_text) if ev_text else "这一段的依据是窗口标题与进程名（元数据档）。"}</p>'
-            f'<p class="ev-meta">置信度 {conf_val:.2f}</p>{lbl_box}</div>'
-            f'<div>{img}</div></div>')
+        if has_shot:
+            ev_body = (
+                f'<div class="ev">'
+                f'<div><p>{_esc(ev_text) if ev_text else "这一段根据窗口标题与进程名归类。"}</p>'
+                f'<p class="ev-meta">置信度 {conf_val:.2f}</p>{lbl_box}</div>'
+                f'<div>{img}</div></div>'
+            )
+        else:
+            no_shot_note = (
+                "敏感窗口只记录时间，不保留截图" if is_sens_blk
+                else ("截图已按保留策略清理" if shot_ref else "未保留截图")
+            )
+            ev_body = (
+                f'<div class="ev no-shot">'
+                f'<div><p>{_esc(ev_text) if ev_text else "这一段根据窗口标题与进程名归类。"}</p>'
+                f'<p class="ev-meta">置信度 {conf_val:.2f} · {no_shot_note}</p>{lbl_box}</div>'
+                f'</div>'
+            )
 
         out.append(
             f'<details class="row" id="blk-{b["id"]}"{attrs}><summary>'
@@ -487,7 +551,8 @@ def _label_toolbar_html(count: int) -> str:
         '<div class="lbl-bar-left">'
         '<span class="lbl-dot"></span>'
         '<span id="lblStatus" aria-live="polite">正在检测本地服务…</span>'
-        f'<span id="lblCount">已校准 {count} 段</span>'
+        '<span class="lbl-sep" aria-hidden="true">·</span>'
+        f'<span id="lblCount" aria-live="polite">已校准 {count} 段</span>'
         '</div>'
         '<div class="lbl-bar-right">'
         '<label class="lbl-chk"><input type="checkbox" id="lblFixDb" checked> 同步修正账单分类</label>'
@@ -498,6 +563,10 @@ def _label_toolbar_html(count: int) -> str:
     )
 
 
+def _js_json(obj) -> str:
+    return json.dumps(obj, ensure_ascii=False).replace("<", "\\u003c")
+
+
 def _label_script_html(day: str, port: int, token: str = "") -> str:
     cat_map = {c: aggregate.label(c) for c in golden.VALID_CATEGORIES}
     color_map = {c: aggregate.color(c) for c in golden.VALID_CATEGORIES}
@@ -505,15 +574,15 @@ def _label_script_html(day: str, port: int, token: str = "") -> str:
     return (
         "<script>\n"
         "(function(){\n"
-        f"  var DAY = {json.dumps(day)};\n"
-        f"  var API = {json.dumps(f'http://127.0.0.1:{int(port)}/api/golden')};\n"
-        f"  var RERENDER = {json.dumps(f'http://127.0.0.1:{int(port)}/api/rerender')};\n"
-        f"  var HEALTH = {json.dumps(f'http://127.0.0.1:{int(port)}/api/health')};\n"
-        f"  var TOKEN = {json.dumps(token)};\n"
-        f"  var TOKEN_HDR = {json.dumps(TOKEN_HEADER)};\n"
+        f"  var DAY = {_js_json(day)};\n"
+        f"  var API = {_js_json(f'http://127.0.0.1:{int(port)}/api/golden')};\n"
+        f"  var RERENDER = {_js_json(f'http://127.0.0.1:{int(port)}/api/rerender')};\n"
+        f"  var HEALTH = {_js_json(f'http://127.0.0.1:{int(port)}/api/health')};\n"
+        f"  var TOKEN = {_js_json(token)};\n"
+        f"  var TOKEN_HDR = {_js_json(TOKEN_HEADER)};\n"
         f"  var STORE_KEY = 'focuspet_golden_' + DAY;\n"
-        f"  var LABELS = {json.dumps(cat_map, ensure_ascii=False)};\n"
-        f"  var COLORS = {json.dumps(color_map, ensure_ascii=False)};\n"
+        f"  var LABELS = {_js_json(cat_map)};\n"
+        f"  var COLORS = {_js_json(color_map)};\n"
         + """  var bar = document.getElementById('lblBar');
   var statusEl = document.getElementById('lblStatus');
   var countEl = document.getElementById('lblCount');
@@ -522,6 +591,21 @@ def _label_script_html(day: str, port: int, token: str = "") -> str:
   var syncBtn = document.getElementById('lblSyncBtn');
   var exportBtn = document.getElementById('lblExportBtn');
   var isOnline = false;
+  var writeQueue = Promise.resolve();
+
+  function enqueue(fn){
+    writeQueue = writeQueue.then(fn, fn);
+    return writeQueue;
+  }
+  function fetchApi(url, options){
+    return fetch(url, options).then(function(r){
+      return r.text().then(function(txt){
+        var data = null;
+        try { data = txt ? JSON.parse(txt) : null; } catch(e){}
+        return {ok: r.ok, status: r.status, data: data};
+      });
+    });
+  }
 
   function authHeaders(jsonBody){
     var h = {};
@@ -612,7 +696,8 @@ def _label_script_html(day: str, port: int, token: str = "") -> str:
   function refreshCount(){
     var n = 0;
     document.querySelectorAll('details.row[data-start]').forEach(function(row){
-      if(row.querySelector('.lbl-btn.active')) n += 1;
+      var hasOt = Boolean(row.querySelector('.lbl-ot.active[data-ot="true"], .lbl-ot.active[data-ot="false"]'));
+      if(row.querySelector('.lbl-btn.active') || hasOt) n += 1;
     });
     if(countEl) countEl.textContent = '已校准 ' + n + ' 段';
     var local = readLocal();
@@ -634,6 +719,8 @@ def _label_script_html(day: str, port: int, token: str = "") -> str:
       meta: {
         current_category: row.getAttribute('data-cat') || '',
         current_activity: row.getAttribute('data-act') || '',
+        orig_category: row.getAttribute('data-orig-cat') || '',
+        orig_activity: row.getAttribute('data-orig-act') || '',
         current_confidence: Number(row.getAttribute('data-conf') || 0),
         dominant_proc: row.getAttribute('data-proc') || '',
         dominant_title: row.getAttribute('data-title') || ''
@@ -651,7 +738,7 @@ def _label_script_html(day: str, port: int, token: str = "") -> str:
     if(ok){
       statusEl.textContent = extra || '本地服务在线 · 改动仅存本机';
     } else {
-      statusEl.textContent = extra || '离线模式 · 改动暂存浏览器，可导出导入';
+      statusEl.textContent = extra || '离线模式 · 改动暂存浏览器，可导出 JSON';
     }
   }
   function setRowMsg(row, text, cls){
@@ -660,25 +747,49 @@ def _label_script_html(day: str, port: int, token: str = "") -> str:
     el.textContent = text;
     el.className = 'lbl-msg ' + (cls || '');
   }
-  function updateRowHeading(row, cat){
+  function updateRowHeading(row, cat, actText){
     var catTitle = row.querySelector('summary .what > b');
+    var actSpan = row.querySelector('summary .what > span');
     var sw = row.querySelector('summary .sw');
     if(catTitle) catTitle.textContent = LABELS[cat] || cat;
     if(sw && COLORS[cat]) sw.style.background = COLORS[cat];
     row.setAttribute('data-cat', cat);
+    if(typeof actText === 'string'){
+      if(actSpan) actSpan.textContent = actText;
+      row.setAttribute('data-act', actText);
+    }
   }
   function saveRow(row, opts){
     opts = opts || {};
     syncKwVisibility(row);
+    var prevState = opts.prevState || null;
     var st = rowState(row);
     var ruleEl = row.querySelector('.lbl-rule');
     var exEl = row.querySelector('.lbl-exempt');
-    if(opts.clearAll){
+    var origCat = row.getAttribute('data-orig-cat') || '';
+    var origAct = row.getAttribute('data-orig-act') || '';
+    var curCatNow = row.getAttribute('data-cat') || '';
+    var wantRevert = Boolean(opts.revertToOrig || (opts.clearAll && origCat && curCatNow !== origCat));
+    if(opts.clearAll || opts.revertToOrig){
       st.expected_category = '';
+      st.expected_on_task = null;
+      st.note = '';
+      row.querySelectorAll('.lbl-ot').forEach(function(b){
+        var isNull = b.getAttribute('data-ot') === 'null';
+        b.classList.toggle('active', isNull);
+        b.setAttribute('aria-pressed', isNull ? 'true' : 'false');
+      });
+      var noteElClr = row.querySelector('.lbl-note');
+      if(noteElClr) noteElClr.value = '';
       st.remember_rule = false;
       st.rule_exempt = false;
       if(ruleEl) ruleEl.checked = false;
       if(exEl) exEl.checked = false;
+      syncKwVisibility(row);
+      row.querySelectorAll('.lbl-btn:not(.clear):not(.lbl-undo)').forEach(function(b){
+        b.classList.remove('active');
+        b.setAttribute('aria-pressed', 'false');
+      });
     }
     if((st.remember_rule || st.rule_exempt) && !st.expected_category){
       var curCat = (row.getAttribute('data-cat') || '').trim();
@@ -692,129 +803,290 @@ def _label_script_html(day: str, port: int, token: str = "") -> str:
         return;
       }
     }
-    if(st.remember_rule && row.getAttribute('data-vol') === '1' && !st.rule_keyword){
-      if(!confirm((row.getAttribute('data-proc') || '该软件') + '在不同场景下用途不同，当前匹配关键词为空，记住后会按整款软件生效。确定吗？')){
-        if(ruleEl) ruleEl.checked = false;
-        st.remember_rule = false;
-        syncKwVisibility(row);
-      }
+    if(!st.remember_rule){
+      st.rule_exempt = false;
+      if(exEl) exEl.checked = false;
     }
+    if(st.remember_rule && row.getAttribute('data-vol') === '1' && !st.rule_keyword){
+      // 保留勾选并展开关键词输入框，引导用户输入关键词而非强制取消勾选陷入死锁
+      syncKwVisibility(row);
+      var kwInput = row.querySelector('.lbl-kw');
+      if(kwInput) kwInput.focus();
+      setRowMsg(row, '多用途软件请先填写匹配关键词并点保存（整款生效请到桌面端「纠错与习惯」设置）', 'warn');
+      return;
+    }
+    var item = payloadOf(row, st);
+    if(wantRevert && origCat){
+      item.revert_to_orig = true;
+      item.orig_category = origCat;
+      item.orig_activity = origAct;
+      // 撤销走服务端 revert_to_orig 专用分支，不走 apply_to_db 覆盖
+      item.apply_to_db = false;
+    }
+    var sig = JSON.stringify(item);
+    if(opts.dedupe && row._lastSavedSig === sig){
+      if(opts.explicitClick) setRowMsg(row, '未改动', '');
+      return;
+    }
+    row._lastSavedSig = sig;
     var seq = (row._seq || 0) + 1;
     row._seq = seq;
     var k = keyOf(row);
     var local = readLocal();
-    var item = payloadOf(row, st);
     item.pending = true;
     item._seq = seq;
     local[k] = item;
     writeLocal(local);
     applyRow(row, st);
     refreshCount();
-    fetch(API, {
-      method: 'POST',
-      headers: authHeaders(true),
-      body: JSON.stringify(item)
-    }).then(function(r){ return r.json(); }).then(function(res){
-      if(row._seq !== seq) return; // 丢弃乱序返回的旧响应
-      if(res && res.ok){
-        var cur = readLocal();
-        if(cur[k] && cur[k]._seq === seq) cur[k].pending = false;
-        writeLocal(cur);
-        setOnline(true);
-        if(res.db_updated && st.expected_category){
-          updateRowHeading(row, st.expected_category);
-          if(rerenderBtn) rerenderBtn.classList.remove('hidden');
-        }
-        applyRow(row, st);
-        if(res.rule_saved && res.db_updated){
-          setRowMsg(row, '已修正账单并记住本机规则', 'ok');
-        } else if(res.rule_saved){
-          setRowMsg(row, '已记住本机规则（后续即生效）', 'ok');
-        } else if(res.db_updated){
-          setRowMsg(row, '已修正本段分类，可点上方「刷新整页汇总」', 'ok');
-        } else if(fixDbEl && fixDbEl.checked && st.expected_category){
-          setRowMsg(row, '已保存本机偏好（原时段边界已变化，未直接改写账单）', 'warn');
+    enqueue(function(){
+      if(row._seq !== seq) return Promise.resolve();
+      return fetchApi(API, {
+        method: 'POST',
+        headers: authHeaders(true),
+        body: JSON.stringify(item)
+      }).then(function(resp){
+        if(row._seq !== seq) return;
+        var res = resp.data;
+        if(resp.ok && res && res.ok){
+          var cur = readLocal();
+          if(cur[k] && cur[k]._seq === seq) cur[k].pending = false;
+          writeLocal(cur);
+          setOnline(true);
+          if(wantRevert && origCat){
+            if(res.db_updated){
+              updateRowHeading(row, origCat, origAct);
+              if(rerenderBtn) rerenderBtn.classList.remove('hidden');
+            }
+          } else if(res.db_updated && st.expected_category){
+            var newAct = (st.expected_category !== origCat)
+              ? ('人工修正：' + (LABELS[st.expected_category] || st.expected_category))
+              : origAct;
+            updateRowHeading(row, st.expected_category, newAct);
+            if(rerenderBtn) rerenderBtn.classList.remove('hidden');
+          } else if(res.db_updated && st.expected_on_task !== null){
+            if(rerenderBtn) rerenderBtn.classList.remove('hidden');
+          }
+          applyRow(row, st);
+          if(wantRevert){
+            setRowMsg(row, res.db_updated ? '已撤销校准并恢复原分类' : '已清除偏好（账单时段未还原）', res.db_updated ? 'ok' : 'warn');
+          } else if(res.rule_saved && res.db_updated){
+            setRowMsg(row, '已修正账单并记住本机规则', 'ok');
+          } else if(res.rule_saved){
+            setRowMsg(row, '已记住本机规则（后续即生效）', 'ok');
+          } else if(res.db_updated && !st.expected_category && st.expected_on_task !== null){
+            setRowMsg(row, '已同步目标符合度到账单', 'ok');
+          } else if(res.db_updated){
+            setRowMsg(row, '已修正本段分类，可点上方「刷新整页汇总」', 'ok');
+          } else if(fixDbEl && fixDbEl.checked && st.expected_category){
+            setRowMsg(row, '已保存本机偏好（原时段边界已变化，未直接改写账单）', 'warn');
+          } else if(st.expected_on_task !== null && !st.expected_category){
+            setRowMsg(row, '已保存目标符合度偏好', 'ok');
+          } else {
+            setRowMsg(row, st.expected_category ? '已保存到本机偏好' : '已清除校准', 'ok');
+          }
+          refreshCount();
+        } else if(resp.status === 400){
+          row._lastSavedSig = '';
+          var cur400 = readLocal();
+          if(cur400[k] && cur400[k]._seq === seq) delete cur400[k];
+          writeLocal(cur400);
+          if(prevState) applyRow(row, prevState);
+          setOnline(true);
+          setRowMsg(row, (res && res.error) ? res.error : '该时段不可校准（可能已变更为敏感段）', 'warn');
+          refreshCount();
+        } else if(resp.status === 401 || resp.status === 403){
+          row._lastSavedSig = '';
+          setOnline(false, '本页令牌已失效，请从托盘重新打开今日日报');
+          setRowMsg(row, '令牌已失效，改动已暂存浏览器', 'warn');
+          refreshCount();
         } else {
-          setRowMsg(row, st.expected_category ? '已保存到本机偏好' : '已清除校准', 'ok');
+          row._lastSavedSig = '';
+          setRowMsg(row, '本地服务异常（HTTP ' + resp.status + '），已暂存浏览器', 'warn');
+          refreshCount();
         }
+      }).catch(function(){
+        if(row._seq !== seq) return;
+        row._lastSavedSig = '';
+        setOnline(false);
+        setRowMsg(row, '本地服务未运行，已暂存浏览器', 'warn');
         refreshCount();
-      } else {
-        setRowMsg(row, '保存失败，已暂存浏览器', 'warn');
-      }
-    }).catch(function(){
-      if(row._seq !== seq) return;
-      setOnline(false);
-      setRowMsg(row, '本地服务未运行，已暂存浏览器', 'warn');
-      refreshCount();
+      });
     });
   }
   function syncPending(){
-    var local = readLocal();
-    var entries = [];
-    Object.keys(local).forEach(function(k){
-      if(local[k] && local[k].pending) entries.push({k: k, seq: local[k]._seq || 0, item: local[k]});
-    });
-    if(!entries.length) return Promise.resolve(true);
-    return fetch(API, {
-      method: 'POST',
-      headers: authHeaders(true),
-      body: JSON.stringify({items: entries.map(function(e){ return e.item; })})
-    }).then(function(r){ return r.json(); }).then(function(res){
-      if(res && res.ok){
-        var cur = readLocal();
-        entries.forEach(function(e){
-          if(cur[e.k] && (cur[e.k]._seq || 0) === e.seq) cur[e.k].pending = false;
-        });
-        writeLocal(cur);
-        if(res.db_updated && rerenderBtn) rerenderBtn.classList.remove('hidden');
-        setOnline(true, '已同步 ' + entries.length + ' 条本地偏好');
-        refreshCount();
-        return true;
+    return enqueue(function(){
+      var local = readLocal();
+      var entries = [];
+      Object.keys(local).forEach(function(k){
+        if(local[k] && local[k].pending) entries.push({k: k, seq: local[k]._seq || 0, item: local[k]});
+      });
+      if(!entries.length) return Promise.resolve(true);
+      var rowsByKey = {};
+      document.querySelectorAll('details.row[data-start]').forEach(function(r){ rowsByKey[keyOf(r)] = r; });
+
+      function applySyncedRow(e, rowUpdated){
+        var r = rowsByKey[e.k];
+        if(!r) return;
+        if(rowUpdated){
+          var origC = r.getAttribute('data-orig-cat') || '';
+          var origA = r.getAttribute('data-orig-act') || '';
+          if(e.item.revert_to_orig && origC){
+            updateRowHeading(r, origC, origA);
+          } else if(e.item.apply_to_db && e.item.expected_category){
+            var na = (e.item.expected_category !== origC)
+              ? ('人工修正：' + (LABELS[e.item.expected_category] || e.item.expected_category))
+              : origA;
+            updateRowHeading(r, e.item.expected_category, na);
+          }
+        }
+        setRowMsg(r, '已同步到本机', 'ok');
       }
-      return false;
-    }).catch(function(){
-      setOnline(false);
-      return false;
+
+      return fetchApi(API, {
+        method: 'POST',
+        headers: authHeaders(true),
+        body: JSON.stringify({items: entries.map(function(e){ return e.item; })})
+      }).then(function(resp){
+        var res = resp.data;
+        if(resp.ok && res && res.ok){
+          var cur = readLocal();
+          var perRow = Array.isArray(res.item_db_updated) ? res.item_db_updated : null;
+          entries.forEach(function(e, idx){
+            if(cur[e.k] && (cur[e.k]._seq || 0) === e.seq) cur[e.k].pending = false;
+            applySyncedRow(e, perRow ? Boolean(perRow[idx]) : Boolean(res.db_updated));
+          });
+          writeLocal(cur);
+          if(res.db_updated && rerenderBtn) rerenderBtn.classList.remove('hidden');
+          setOnline(true, '已同步 ' + entries.length + ' 条本地偏好');
+          refreshCount();
+          return true;
+        }
+        if(resp.status === 401 || resp.status === 403){
+          setOnline(false, '本页令牌已失效，请从托盘重新打开今日日报');
+          refreshCount();
+          return false;
+        }
+        if(resp.status !== 400){
+          setOnline(false, '本地服务异常（HTTP ' + resp.status + '），请稍后重试');
+          refreshCount();
+          return false;
+        }
+        // 批量被 HTTP 400 拒绝时自动降级逐条同步：仅清除确实返回 400 的失效/敏感条目，保留合法待同步项
+        var okCount = 0;
+        var dropCount = 0;
+        var anyDb = false;
+        var aborted = '';
+        var p = Promise.resolve();
+        entries.forEach(function(e){
+          p = p.then(function(){
+            if(aborted) return;
+            return fetchApi(API, {
+              method: 'POST',
+              headers: authHeaders(true),
+              body: JSON.stringify(e.item)
+            }).then(function(ir){
+              var r1 = ir.data;
+              var cur = readLocal();
+              if(ir.ok && r1 && r1.ok){
+                if(cur[e.k] && (cur[e.k]._seq || 0) === e.seq) cur[e.k].pending = false;
+                writeLocal(cur);
+                okCount += 1;
+                if(r1.db_updated) anyDb = true;
+                applySyncedRow(e, Boolean(r1.db_updated));
+              } else if(ir.status === 400){
+                if(cur[e.k] && (cur[e.k]._seq || 0) === e.seq) delete cur[e.k];
+                writeLocal(cur);
+                dropCount += 1;
+                if(rowsByKey[e.k]){
+                  setRowMsg(
+                    rowsByKey[e.k],
+                    (r1 && r1.error) ? (r1.error + '，已跳过') : '该时段不可同步（可能已变更为敏感段），已跳过',
+                    'warn'
+                  );
+                }
+              } else if(ir.status === 401 || ir.status === 403){
+                aborted = 'auth';
+              } else {
+                aborted = 'err';
+              }
+            }).catch(function(){
+              aborted = 'net';
+            });
+          });
+        });
+        return p.then(function(){
+          if(aborted === 'auth'){
+            setOnline(false, '本页令牌已失效，请从托盘重新打开今日日报');
+            refreshCount();
+            return false;
+          }
+          if(aborted){
+            setOnline(false);
+            refreshCount();
+            return false;
+          }
+          if(anyDb && rerenderBtn) rerenderBtn.classList.remove('hidden');
+          var msg = '已同步 ' + okCount + ' 条' + (dropCount ? ('，跳过 ' + dropCount + ' 条无效暂存') : '');
+          setOnline(true, msg);
+          refreshCount();
+          return true;
+        });
+      }).catch(function(){
+        setOnline(false);
+        refreshCount();
+        return false;
+      });
     });
   }
 
   document.querySelectorAll('details.row[data-start]').forEach(function(row){
     row.querySelectorAll('.lbl-btn:not(.lbl-undo)').forEach(function(btn){
       btn.addEventListener('click', function(){
+        var prevState = rowState(row);
         var val = btn.getAttribute('data-val') || '';
         row.querySelectorAll('.lbl-btn:not(.clear):not(.lbl-undo)').forEach(function(b){
-          b.classList.toggle('active', val !== '' && b === btn);
+          var on = (val !== '' && b === btn);
+          b.classList.toggle('active', on);
+          b.setAttribute('aria-pressed', on ? 'true' : 'false');
         });
-        saveRow(row, {clearAll: val === ''});
+        saveRow(row, {clearAll: val === '', prevState: prevState});
       });
     });
     var undoBtn = row.querySelector('.lbl-undo');
     if(undoBtn){
       undoBtn.addEventListener('click', function(){
-        var orig = row.getAttribute('data-orig-cat') || '';
-        if(!orig) return;
-        row.querySelectorAll('.lbl-btn:not(.clear):not(.lbl-undo)').forEach(function(b){
-          b.classList.toggle('active', b.getAttribute('data-val') === orig);
-        });
-        saveRow(row);
+        saveRow(row, {revertToOrig: true});
       });
     }
     row.querySelectorAll('.lbl-ot').forEach(function(btn){
       btn.addEventListener('click', function(){
-        row.querySelectorAll('.lbl-ot').forEach(function(b){ b.classList.remove('active'); });
+        var prevState = rowState(row);
+        row.querySelectorAll('.lbl-ot').forEach(function(b){
+          b.classList.remove('active');
+          b.setAttribute('aria-pressed', 'false');
+        });
         btn.classList.add('active');
-        saveRow(row);
+        btn.setAttribute('aria-pressed', 'true');
+        saveRow(row, {prevState: prevState});
       });
     });
     var ruleEl = row.querySelector('.lbl-rule');
     if(ruleEl){
-      ruleEl.addEventListener('change', function(){ saveRow(row); });
+      ruleEl.addEventListener('change', function(){
+        var prevState = rowState(row);
+        prevState.remember_rule = !ruleEl.checked;
+        if(!ruleEl.checked && exEl) exEl.checked = false;
+        saveRow(row, {prevState: prevState});
+      });
     }
     var exEl = row.querySelector('.lbl-exempt');
     if(exEl){
       exEl.addEventListener('change', function(){
+        var prevState = rowState(row);
+        prevState.rule_exempt = !exEl.checked;
         if(exEl.checked && ruleEl && !ruleEl.checked) ruleEl.checked = true;
-        saveRow(row);
+        saveRow(row, {prevState: prevState});
       });
     }
     var kwEl = row.querySelector('.lbl-kw');
@@ -823,7 +1095,17 @@ def _label_script_html(day: str, port: int, token: str = "") -> str:
         if(e.key === 'Enter'){ e.preventDefault(); kwEl.blur(); }
       });
       kwEl.addEventListener('change', function(){
-        if(ruleEl && ruleEl.checked) saveRow(row);
+        if(ruleEl && ruleEl.checked) saveRow(row, {dedupe: true});
+      });
+    }
+    var kwSave = row.querySelector('.lbl-kw-save');
+    if(kwSave){
+      kwSave.addEventListener('click', function(){
+        if(ruleEl && ruleEl.checked){
+          saveRow(row, {dedupe: true, explicitClick: true});
+        } else {
+          setRowMsg(row, '请先勾选「记住为本机规则」', 'warn');
+        }
       });
     }
     var noteEl = row.querySelector('.lbl-note');
@@ -831,7 +1113,11 @@ def _label_script_html(day: str, port: int, token: str = "") -> str:
       noteEl.addEventListener('keydown', function(e){
         if(e.key === 'Enter'){ e.preventDefault(); noteEl.blur(); }
       });
-      noteEl.addEventListener('change', function(){ saveRow(row); });
+      noteEl.addEventListener('change', function(){ saveRow(row, {dedupe: true}); });
+    }
+    var noteSave = row.querySelector('.lbl-note-save');
+    if(noteSave){
+      noteSave.addEventListener('click', function(){ saveRow(row, {dedupe: true, explicitClick: true}); });
     }
   });
 
@@ -839,19 +1125,31 @@ def _label_script_html(day: str, port: int, token: str = "") -> str:
     rerenderBtn.addEventListener('click', function(){
       rerenderBtn.disabled = true;
       rerenderBtn.textContent = '正在刷新…';
-      syncPending().then(function(){
-        return fetch(RERENDER, {
+      syncPending().then(function(synced){
+        if(!synced){
+          rerenderBtn.disabled = false;
+          rerenderBtn.textContent = '刷新整页汇总';
+          setOnline(false, '尚有本地改动未能同步，请稍后重试或先导出 JSON');
+          return null;
+        }
+        return fetchApi(RERENDER, {
           method: 'POST',
           headers: authHeaders(true),
           body: JSON.stringify({day: DAY})
         });
-      }).then(function(r){ return r.json(); }).then(function(res){
-        if(res && res.ok){
+      }).then(function(resp){
+        if(resp === null) return;
+        var res = resp.data;
+        if(resp.ok && res && res.ok){
           window.location.reload();
+        } else if(resp.status === 401 || resp.status === 403){
+          rerenderBtn.disabled = false;
+          rerenderBtn.textContent = '刷新整页汇总';
+          setOnline(false, '本页令牌已失效，请从托盘重新打开今日日报');
         } else {
           rerenderBtn.disabled = false;
           rerenderBtn.textContent = '刷新整页汇总';
-          setOnline(true, '重渲染失败，请稍后重试');
+          setOnline(true, (res && res.error) ? res.error : ('重渲染失败（HTTP ' + resp.status + '）'));
         }
       }).catch(function(){
         rerenderBtn.disabled = false;
@@ -861,14 +1159,16 @@ def _label_script_html(day: str, port: int, token: str = "") -> str:
     });
   }
   if(syncBtn){
-    syncBtn.addEventListener('click', function(){ syncPending(); });
+    syncBtn.addEventListener('click', function(){
+      syncPending();
+    });
   }
   if(exportBtn){
     exportBtn.addEventListener('click', function(){
       var items = [];
       document.querySelectorAll('details.row[data-start]').forEach(function(row){
         var st = rowState(row);
-        if(st.expected_category || st.expected_on_task !== null || st.note || st.remember_rule){
+        if(st.expected_category || st.expected_on_task !== null || st.note || st.remember_rule || st.rule_exempt){
           items.push(payloadOf(row, st));
         }
       });
@@ -882,38 +1182,73 @@ def _label_script_html(day: str, port: int, token: str = "") -> str:
     });
   }
 
-  // 初始化：先恢复本地暂存，再尝试连本地服务同步并对齐服务端状态
+  // 初始化：先恢复本地暂存与撤销按钮显隐，再把拉取服务端状态纳入串行队列
   var cached = readLocal();
   document.querySelectorAll('details.row[data-start]').forEach(function(row){
     var k = keyOf(row);
-    if(cached[k]) applyRow(row, cached[k]);
+    if(cached[k]){
+      applyRow(row, cached[k]);
+    } else {
+      var undoBtn = row.querySelector('.lbl-undo');
+      if(undoBtn){
+        var orig = row.getAttribute('data-orig-cat') || '';
+        var curCat = row.getAttribute('data-cat') || '';
+        undoBtn.classList.toggle('hidden', !orig || curCat === orig);
+      }
+    }
   });
   refreshCount();
 
-  fetch(HEALTH, {headers: authHeaders(false)}).then(function(r){ return r.json(); }).then(function(h){
-    if(!h || !h.ok) throw new Error('bad');
-    return syncPending().then(function(){
-      return fetch(API.replace('/api/golden', '/api/golden?day=' + encodeURIComponent(DAY)), {headers: authHeaders(false)});
-    }).then(function(r){ return r.json(); }).then(function(res){
-      if(res && res.ok && res.labels){
-        var cur = readLocal();
-        document.querySelectorAll('details.row[data-start]').forEach(function(row){
-          var k = keyOf(row);
-          if(res.labels[k]){
-            var merged = Object.assign({}, cur[k] || {}, res.labels[k]);
-            applyRow(row, merged);
-            var item = payloadOf(row, merged);
-            item.pending = false;
-            cur[k] = item;
-          } else if(cur[k] && !cur[k].pending){
-            delete cur[k];
-            applyRow(row, {expected_category: '', expected_on_task: null, note: ''});
+  fetchApi(HEALTH).then(function(h){
+    if(!h.ok || !h.data || !h.data.ok) throw new Error('bad');
+    return syncPending().then(function(synced){
+      if(!synced) return;
+      return enqueue(function(){
+        return fetchApi(
+          API.replace('/api/golden', '/api/golden?day=' + encodeURIComponent(DAY)),
+          {headers: authHeaders(false)}
+        ).then(function(resp){
+          var res = resp.data;
+          if(resp.status === 401 || resp.status === 403){
+            setOnline(false, '本页令牌已失效，请从托盘重新打开今日日报');
+            refreshCount();
+            return;
           }
+          if(resp.ok && res && res.ok && res.labels){
+            var cur = readLocal();
+            document.querySelectorAll('details.row[data-start]').forEach(function(row){
+              var k = keyOf(row);
+              if(cur[k] && cur[k].pending) return; // 保护尚未同步的新本地改动，不被旧 GET 覆盖
+              if(res.labels[k]){
+                var srv = res.labels[k];
+                var merged = {
+                  expected_category: srv.expected_category || '',
+                  expected_on_task: (srv.expected_on_task === true || srv.expected_on_task === false) ? srv.expected_on_task : null,
+                  note: srv.note || '',
+                  remember_rule: false,
+                  rule_exempt: false
+                };
+                applyRow(row, merged);
+                var item = payloadOf(row, merged);
+                item.pending = false;
+                cur[k] = item;
+              } else if(cur[k]){
+                delete cur[k];
+                applyRow(row, {
+                  expected_category: '',
+                  expected_on_task: null,
+                  note: '',
+                  remember_rule: false,
+                  rule_exempt: false
+                });
+              }
+            });
+            writeLocal(cur);
+            refreshCount();
+          }
+          setOnline(true);
         });
-        writeLocal(cur);
-        refreshCount();
-      }
-      setOnline(true);
+      });
     });
   }).catch(function(){
     setOnline(false);
@@ -928,18 +1263,25 @@ def render_day(cfg: dict, store, day: str | None = None,
                open_browser: bool | None = None, out_name: str | None = None,
                enable_labeling: bool | None = None, ruleset=None) -> Path:
     day = day or day_of(time.time())
+    if not _valid_day(day):
+        raise ValueError(f"非法日期参数：{day}")
+    if out_name is not None:
+        if Path(out_name).name != out_name or ".." in out_name or "/" in out_name or "\\" in out_name:
+            raise ValueError(f"非法输出文件名：{out_name}")
     d = collect(store, day)
     m = d["metrics"]
     if enable_labeling is None:
         enable_labeling = (out_name != "demo.html")
     existing = golden.day_labels(day) if enable_labeling else {}
     port = int(cfg.get("report", {}).get("label_port", 18923))
-    token = get_label_token(store) if enable_labeling else ""
+    # 日报仅内嵌绑定该日期的 HMAC 作用域令牌，绝不写入跨天主密钥
+    token = get_day_token(store, day) if enable_labeling else ""
 
     if not d["blocks"]:
         if d["samples"]:
-            summary = "刚开始记录，还没攒够第一批（15 分钟），过一会儿再看。"
-            sub = (f"已经记下 {d['samples']} 条采样；第一批分析会在本个 15 分钟窗口结束时完成。")
+            wait_lbl = f"{int(cfg['analyze'].get('batch_minutes', 15))} 分钟" if vlm.enabled(cfg) else "1 分钟"
+            summary = f"刚开始记录，还没攒够第一批（{wait_lbl}），过一会儿再看。"
+            sub = f"已经记下 {d['samples']} 条采样；第一批分析会在本个 {wait_lbl} 窗口结束时完成。"
         else:
             summary = "今天还没有数据——程序可能没在运行。"
             sub = "先让余光跑一天，晚上再来看。"
@@ -965,7 +1307,16 @@ def render_day(cfg: dict, store, day: str | None = None,
     )
     tpl = Template(TEMPLATE.read_text(encoding="utf-8"))
     blocks_html = _blocks(d, existing=existing, enable_labeling=enable_labeling, ruleset=rs)
-    labeled_count = sum(1 for v in existing.values() if v.get("expected_category"))
+    rendered_keys = {
+        f"{int(b['start_ts'])}-{int(b['end_ts'])}"
+        for b in d["blocks"]
+        if b["category"] != "gap"
+    }
+    labeled_count = sum(
+        1 for k, v in existing.items()
+        if k in rendered_keys
+        and (v.get("expected_category") or v.get("expected_on_task") in (True, False))
+    )
     out = tpl.safe_substitute(
         title=f"余光 · {day} 时间账单",
         date_cn=date_cn,

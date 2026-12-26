@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import queue
 import sys
+import threading
 import time
 
 from PySide6.QtCore import QTimer
@@ -157,7 +158,13 @@ class Tray(QSystemTrayIcon):
             text=goal["text"] if goal else "",
         )
         if ok and text.strip():
-            self.app.store.set_goal(text.strip())
+            from .. import goalkind
+            new_text = text.strip()
+            old_text = str(goal["text"]).strip() if goal else ""
+            old_kind = (goal["kind"] if (goal and "kind" in goal.keys()) else "auto") or "auto"
+            # 仅当目标文本未改变时保留旧类型；换了新目标则按新文本重新识别，避免从休闲换工作仍被静默当休闲
+            new_kind = old_kind if (old_text and new_text == old_text) else goalkind.guess(new_text)
+            self.app.store.set_goal(new_text, kind=new_kind)
             judge = getattr(self.app, "judge", None)
             if judge is not None and hasattr(judge, "end_rest"):
                 judge.end_rest()
@@ -186,25 +193,40 @@ class Tray(QSystemTrayIcon):
             self.panel.refresh()
         self.message("余光", "采集已暂停" if checked else "采集已恢复")
 
+    def _run_report_async(self, what: str, kind: str) -> None:
+        """在后台线程生成报表并拉起浏览器，绝不阻塞 Qt 主线程与桌宠动画。"""
+        if getattr(self, "_report_busy", False):
+            return
+        self._report_busy = True
+
+        def worker() -> None:
+            try:
+                from ..report.render import open_in_browser, render_day
+                from ..report.summary import render_period
+                if kind == "daily":
+                    path = render_day(
+                        self.app.cfg, self.app.store, day_of(time.time()),
+                        open_browser=False, ruleset=getattr(self.app, "rules", None),
+                    )
+                else:
+                    path = render_period(self.app.cfg, self.app.store, kind, open_browser=False)
+                if open_in_browser(path, self.app.cfg):
+                    self.bridge.push(-2, f"{what}已生成并打开：{path.name}")
+                else:
+                    self.bridge.push(-2, f"{what}已生成但未能自动打开浏览器：{path}")
+            except Exception as exc:
+                log.warning("托盘生成%s失败：%s", what, exc)
+                self.bridge.push(-2, f"{what}生成失败：{exc}")
+            finally:
+                self._report_busy = False
+
+        threading.Thread(target=worker, daemon=True, name=f"tray-report-{kind}").start()
+
     def _open_report(self):
-        from ..report.render import render_day
-        try:
-            path = render_day(self.app.cfg, self.app.store, day_of(time.time()),
-                              ruleset=getattr(self.app, "rules", None))
-            self.message("余光", f"日报已生成：{path.name}")
-        except Exception as exc:
-            log.warning("托盘生成日报失败：%s", exc)
-            self.message("余光", f"日报生成失败：{exc}")
+        self._run_report_async("日报", "daily")
 
     def _open_period(self, kind: str):
-        from ..report.summary import render_period
-        what = "周报" if kind == "weekly" else "月报"
-        try:
-            path = render_period(self.app.cfg, self.app.store, kind)
-            self.message("余光", f"{what}已生成：{path.name}")
-        except Exception as exc:
-            log.warning("托盘生成%s失败：%s", what, exc)
-            self.message("余光", f"{what}生成失败：{exc}")
+        self._run_report_async("周报" if kind == "weekly" else "月报", kind)
 
     def _dialog_parent(self):
         return self.panel if (self.panel is not None and self.panel.isVisible()) else None
@@ -228,6 +250,14 @@ class Tray(QSystemTrayIcon):
             self.message("余光", "偏好设置已保存")
 
     def _quit(self):
+        from PySide6.QtWidgets import QMessageBox
+        if QMessageBox.question(
+            self._dialog_parent(), "退出余光", "退出后不再记录，确定吗？",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        ) != QMessageBox.Yes:
+            return
+        if self.panel is not None and hasattr(self.panel, "_flush_report_time"):
+            self.panel._flush_report_time()
         self.app.stop()
         QApplication.quit()
 
@@ -241,8 +271,12 @@ class Tray(QSystemTrayIcon):
             if level == -2:                 # 系统通知：日报 / 周报 / 月报生成
                 self.showMessage("余光", text, QSystemTrayIcon.Information, 6000)
                 continue
-            if self.pet.mode != "hidden":
+            if self.pet.mode == "top":
                 self.pet.alert(text, 5000, level)
+            elif self.pet.mode == "desktop":
+                # 桌面档桌宠位于普通窗口之下，同步弹托盘气泡确保不被全屏/最大化窗口挡住
+                self.pet.alert(text, 5000, level)
+                self.showMessage("余光", text, QSystemTrayIcon.Information, 4000)
             else:
                 self.showMessage("余光", text, QSystemTrayIcon.Information, 4000)
 
@@ -253,6 +287,7 @@ def run_ui(app, show_panel: bool = False) -> int:
     qapp.setApplicationName("余光")
     qapp.setApplicationDisplayName("余光")
     qapp.setWindowIcon(app_icon())
+    qapp.setStyleSheet(APP_STYLE)
 
     bridge = UiBridge()
     app.bridge = bridge

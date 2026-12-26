@@ -6,9 +6,10 @@
 """
 from __future__ import annotations
 
+import threading
 import time
 
-from PySide6.QtCore import Qt, QTimer, QTime
+from PySide6.QtCore import Qt, QTimer, QTime, Signal
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QFrame, QHBoxLayout,
                                QInputDialog, QLabel, QMessageBox, QPushButton,
                                QTimeEdit, QVBoxLayout, QWidget)
@@ -28,13 +29,25 @@ def _repolish(widget) -> None:
 
 
 class ControlPanel(QWidget):
+    _report_done = Signal(str, object, bool, str)
+    _autostart_done = Signal(bool, str)
+
     def __init__(self, app):
         super().__init__()
         self.app = app
+        self._report_busy = False
+        self._autostart_busy = False
+        self._pending_report_time: str | None = None
         self.setWindowTitle("余光 · 控制面板")
         self.setStyleSheet(APP_STYLE)
         self.setMinimumWidth(468)
         self._build()
+        self._report_done.connect(self._on_report_done, Qt.QueuedConnection)
+        self._autostart_done.connect(self._on_autostart_done, Qt.QueuedConnection)
+        self._rt_timer = QTimer(self)
+        self._rt_timer.setSingleShot(True)
+        self._rt_timer.setInterval(350)
+        self._rt_timer.timeout.connect(self._flush_report_time)
         self.refresh()
         self._timer = QTimer(self)
         self._timer.timeout.connect(self.refresh)
@@ -88,11 +101,12 @@ class ControlPanel(QWidget):
         title_col.addWidget(title)
         title_col.addWidget(sub)
 
-        badge = QFrame()
-        badge.setObjectName("statusBadge")
-        b_lay = QHBoxLayout(badge)
-        b_lay.setContentsMargins(10, 5, 10, 5)
-        b_lay.setSpacing(7)
+        self._badge = QFrame()
+        self._badge.setObjectName("statusBadge")
+        self._badge.setProperty("status", "running")
+        b_lay = QHBoxLayout(self._badge)
+        b_lay.setContentsMargins(10, 4, 11, 4)
+        b_lay.setSpacing(6)
         self._state_dot = QFrame()
         self._state_dot.setObjectName("statusDot")
         self._state_dot.setProperty("status", "running")
@@ -104,7 +118,7 @@ class ControlPanel(QWidget):
 
         head.addLayout(title_col)
         head.addStretch()
-        head.addWidget(badge, 0, Qt.AlignVCenter)
+        head.addWidget(self._badge, 0, Qt.AlignVCenter)
         root.addLayout(head)
 
         # ---- 区域 1：今日目标与小休
@@ -113,6 +127,7 @@ class ControlPanel(QWidget):
         goal_top.setSpacing(8)
         self.lbl_goal = QLabel("")
         self.lbl_goal.setObjectName("goal")
+        self.lbl_goal.setTextFormat(Qt.PlainText)
         self.lbl_goal.setWordWrap(True)
         goal_top.addWidget(self.lbl_goal, 1)
 
@@ -138,10 +153,10 @@ class ControlPanel(QWidget):
         rest_mins = int(self.app.cfg["judge"].get("rest_minutes", 10))
         self.btn_rest = QPushButton(f"小休 {rest_mins} 分")
         self.btn_rest.setObjectName("rest")
-        self.btn_rest.setMinimumWidth(124)
+        self.btn_rest.setMinimumWidth(138)
         self.btn_rest.clicked.connect(self._toggle_rest)
-        act_row.addWidget(self.btn_carry, 2)
-        act_row.addWidget(self.btn_goal, 2)
+        act_row.addWidget(self.btn_carry, 1)
+        act_row.addWidget(self.btn_goal, 1)
         act_row.addWidget(self.btn_rest, 0)
         goal_lay.addLayout(act_row)
 
@@ -188,6 +203,7 @@ class ControlPanel(QWidget):
         self.lbl_stats.setWordWrap(True)
         self.lbl_live = QLabel("")
         self.lbl_live.setObjectName("liveStatus")
+        self.lbl_live.setTextFormat(Qt.PlainText)
         self.lbl_live.setWordWrap(True)
         meta_col.addWidget(self.lbl_stats)
         meta_col.addWidget(self.lbl_live)
@@ -201,12 +217,14 @@ class ControlPanel(QWidget):
 
         row1 = QHBoxLayout()
         row1.setSpacing(8)
+        self._report_buttons: list[QPushButton] = []
         for text, slot in (("今日日报", self._open_daily),
                            ("本周周报", self._open_weekly),
                            ("本月月报", self._open_monthly)):
             b = QPushButton(text)
             b.clicked.connect(slot)
             row1.addWidget(b, 1)
+            self._report_buttons.append(b)
         tool_lay.addLayout(row1)
 
         row2 = QHBoxLayout()
@@ -231,13 +249,15 @@ class ControlPanel(QWidget):
         lbl_pet.setStyleSheet("background:transparent;")
         row_pet.addWidget(lbl_pet)
         self.pet_mode = QComboBox()
+        self.pet_mode.setMaximumWidth(180)
         self.pet_mode.addItem("始终置顶", "top")
         self.pet_mode.addItem("只在桌面显示", "desktop")
         self.pet_mode.addItem("不显示", "hidden")
         self.pet_mode.setCurrentIndex(max(0, self.pet_mode.findData(
             str(self.app.cfg["ui"].get("pet_mode", "top")))))
         self.pet_mode.currentIndexChanged.connect(self._change_pet_mode)
-        row_pet.addWidget(self.pet_mode, 1)
+        row_pet.addWidget(self.pet_mode)
+        row_pet.addStretch()
         pref_lay.addLayout(row_pet)
 
         row3 = QHBoxLayout()
@@ -252,6 +272,7 @@ class ControlPanel(QWidget):
         row3.addWidget(lbl_rt)
         self.time_edit = QTimeEdit()
         self.time_edit.setDisplayFormat("HH:mm")
+        self.time_edit.setFixedWidth(84)
         hh, mm = self._report_hm()
         self.time_edit.blockSignals(True)
         self.time_edit.setTime(QTime(hh, mm))
@@ -271,8 +292,9 @@ class ControlPanel(QWidget):
         try:
             day = day_of(time.time())
             blocks = [dict(b) for b in self.app.store.blocks(day)]
-            m = metrics(blocks)
             goal = self.app.store.active_goal()
+            day_goal = self.app.store.goal_of_day(day) if hasattr(self.app.store, "goal_of_day") else goal
+            m = metrics(blocks, has_goal=(day_goal is not None))
 
             rem = 0
             judge = getattr(self.app, "judge", None)
@@ -294,12 +316,15 @@ class ControlPanel(QWidget):
             if self._state_dot.property("status") != status_key:
                 self._state_dot.setProperty("status", status_key)
                 _repolish(self._state_dot)
+            if self._badge.property("status") != status_key:
+                self._badge.setProperty("status", status_key)
+                _repolish(self._badge)
 
             rest_mins = int(self.app.cfg["judge"].get("rest_minutes", 10))
             if hasattr(self, "btn_rest"):
                 if rem > 0:
                     rem_min = max(1, (rem + 59) // 60)
-                    self.btn_rest.setText(f"结束小休 ({rem_min}m)")
+                    self.btn_rest.setText(f"结束小休（{rem_min} 分）")
                     if self.btn_rest.property("active") != "true":
                         self.btn_rest.setProperty("active", "true")
                         _repolish(self.btn_rest)
@@ -311,8 +336,7 @@ class ControlPanel(QWidget):
 
             if goal:
                 gk = goal["kind"] if "kind" in goal.keys() else "auto"
-                suffix = "" if gk == "auto" else f"（{goalkind.label(gk)}）"
-                self.lbl_goal.setText(f"今日目标：{goal['text']}{suffix}")
+                self.lbl_goal.setText(f"今日目标：{goal['text']}")
                 new_empty = "false"
                 idx = self.goal_kind.findData(gk)
                 if idx >= 0 and self.goal_kind.currentIndex() != idx:
@@ -367,7 +391,10 @@ class ControlPanel(QWidget):
                 self.lbl_live.hide()
 
             self.btn_pause.setText("继续采集" if self.app.paused else "暂停采集")
-            self.chk_autostart.setChecked(autostart.is_installed())
+            if not self._autostart_busy:
+                self.chk_autostart.blockSignals(True)
+                self.chk_autostart.setChecked(autostart.is_installed())
+                self.chk_autostart.blockSignals(False)
         except Exception:
             log.debug("刷新面板失败", exc_info=True)
 
@@ -457,18 +484,51 @@ class ControlPanel(QWidget):
         self.refresh()
 
     def _open_daily(self) -> None:
-        from ..report.render import render_day
-        try:
-            path = render_day(self.app.cfg, self.app.store, day_of(time.time()),
-                              open_browser=False, ruleset=getattr(self.app, "rules", None))
-            self._after_render(path, "日报")
-        except Exception as exc:
-            QMessageBox.warning(self, "生成失败", str(exc))
+        self._run_report_async("日报", "daily")
 
-    def _after_render(self, path, what: str) -> None:
-        """浏览器打开成功时改用非阻断通知，失败才弹窗指路。"""
-        from ..report.render import open_in_browser
-        if open_in_browser(path, self.app.cfg):
+    def _open_weekly(self) -> None:
+        self._run_report_async("周报", "weekly")
+
+    def _open_monthly(self) -> None:
+        self._run_report_async("月报", "monthly")
+
+    def _run_report_async(self, what: str, kind: str) -> None:
+        """在后台线程生成报表并拉起浏览器，避免 SQLite 汇总与浏览器等待卡顿主界面。"""
+        if self._report_busy:
+            return
+        self._report_busy = True
+        for b in self._report_buttons:
+            b.setEnabled(False)
+        self.lbl_live.setText(f"正在生成{what}…")
+        self.lbl_live.show()
+
+        def worker() -> None:
+            try:
+                from ..report.render import open_in_browser, render_day
+                from ..report.summary import render_period
+                if kind == "daily":
+                    path = render_day(
+                        self.app.cfg, self.app.store, day_of(time.time()),
+                        open_browser=False, ruleset=getattr(self.app, "rules", None),
+                    )
+                else:
+                    path = render_period(self.app.cfg, self.app.store, kind, open_browser=False)
+                opened = bool(open_in_browser(path, self.app.cfg))
+                self._report_done.emit(what, path, opened, "")
+            except Exception as exc:
+                self._report_done.emit(what, None, False, str(exc))
+
+        threading.Thread(target=worker, daemon=True, name=f"report-{kind}").start()
+
+    def _on_report_done(self, what: str, path, opened: bool, err: str) -> None:
+        self._report_busy = False
+        for b in self._report_buttons:
+            b.setEnabled(True)
+        if err:
+            QMessageBox.warning(self, "生成失败", err)
+            self.refresh()
+            return
+        if opened and path is not None:
             notify_fn = getattr(self.app, "notify", None)
             if callable(notify_fn):
                 notify_fn(what, f"已生成并打开 {path.name}")
@@ -479,20 +539,6 @@ class ControlPanel(QWidget):
             self, what,
             f"已生成，但浏览器没能自动打开。\n\n文件位置：\n{path}\n\n"
             "可以直接到上面这个路径双击打开；也可以在设置里指定 report.browser。")
-
-    def _open_weekly(self) -> None:
-        self._open_period("weekly")
-
-    def _open_monthly(self) -> None:
-        self._open_period("monthly")
-
-    def _open_period(self, kind: str) -> None:
-        from ..report.summary import render_period
-        try:
-            path = render_period(self.app.cfg, self.app.store, kind, open_browser=False)
-            self._after_render(path, "周报" if kind == "weekly" else "月报")
-        except Exception as exc:
-            QMessageBox.warning(self, "生成失败", str(exc))
 
     def _open_settings(self) -> None:
         from .settings import SettingsDialog
@@ -508,24 +554,53 @@ class ControlPanel(QWidget):
         self.refresh()
 
     def _toggle_autostart(self) -> None:
-        try:
-            if self.chk_autostart.isChecked():
-                autostart.install()
-            else:
-                autostart.uninstall()
-            self.chk_autostart.setChecked(autostart.is_installed())
-        except Exception as exc:
-            self.chk_autostart.setChecked(autostart.is_installed())
-            QMessageBox.warning(self, "开机自启设置失败", str(exc)[:400])
+        if self._autostart_busy:
+            return
+        want = self.chk_autostart.isChecked()
+        self._autostart_busy = True
+        self.chk_autostart.setEnabled(False)
+
+        def worker() -> None:
+            try:
+                if want:
+                    autostart.install()
+                else:
+                    autostart.uninstall()
+                self._autostart_done.emit(autostart.is_installed(), "")
+            except Exception as exc:
+                self._autostart_done.emit(autostart.is_installed(), str(exc)[:400])
+
+        threading.Thread(target=worker, daemon=True, name="panel-autostart").start()
+
+    def _on_autostart_done(self, installed: bool, err: str) -> None:
+        self._autostart_busy = False
+        self.chk_autostart.setEnabled(True)
+        self.chk_autostart.blockSignals(True)
+        self.chk_autostart.setChecked(installed)
+        self.chk_autostart.blockSignals(False)
+        if err:
+            QMessageBox.warning(self, "开机自启设置失败", err)
 
     def _save_report_time(self, t: QTime) -> None:
-        self.app.cfg["report"]["time"] = t.toString("HH:mm")
+        self._pending_report_time = t.toString("HH:mm")
+        self._rt_timer.start()
+
+    def _flush_report_time(self) -> None:
+        if not self._pending_report_time:
+            return
+        val = self._pending_report_time
+        self._pending_report_time = None
+        self.app.cfg["report"]["time"] = val
         config.save(self.app.cfg)
-        log.info("日报时间改为 %s", self.app.cfg["report"]["time"])
+        log.info("日报时间改为 %s", val)
 
     def _quit(self) -> None:
-        if QMessageBox.question(self, "退出余光", "退出后不再记录，确定吗？") != QMessageBox.Yes:
+        if QMessageBox.question(
+            self, "退出余光", "退出后不再记录，确定吗？",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        ) != QMessageBox.Yes:
             return
+        self._flush_report_time()
         self.app.stop()
         from PySide6.QtWidgets import QApplication
         QApplication.quit()

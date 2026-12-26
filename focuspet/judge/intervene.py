@@ -86,11 +86,15 @@ class Intervener:
             return None
 
         goal = self.store.active_goal(now)
+        goal_started = int(goal["started_ts"]) if (goal and "started_ts" in goal.keys()) else 0
+        eff_start = max(int(block["start_ts"]), goal_started)
+        mins = max(1, int((now - eff_start) / 60))
+        rem = mins % 25
         ctx = {
             "goal": goal["text"] if goal else "今天的目标",
-            "mins": max(1, int((now - int(block["start_ts"])) / 60)),
-            "left": 25 - max(1, int((now - int(block["start_ts"])) / 60)) % 25,
-            "n": self._count_today(now),
+            "mins": mins,
+            "left": (25 - rem) if rem else 25,
+            "n": self._count_today(now) + 1,
             "task": goal["text"] if goal else "手头这件事",
             "x": 25,
         }

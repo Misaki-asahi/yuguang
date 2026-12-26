@@ -1,4 +1,4 @@
-# 分类规则表（设计方案 附录 B 的起始版，40 条）
+# 分类规则表（默认内置通用规则集，按实际场景持续演进）
 # 规则一律进 YAML，改规则不用改代码。
 # weight >= 0.9 直接用规则结论；0.6~0.9 与模型结论交叉验证；< 0.6 交给模型。
 # 每条带 id 和一句 note，三个月不清就清一次（17 节风险表）。
@@ -57,7 +57,7 @@ rules:
 
   - id: ai_web
     note: 浏览器里的 AI 助手，多数时候是查资料或干活
-    when: {proc: [chrome.exe, msedge.exe, firefox.exe], title_contains: [ChatGPT, Claude, Gemini, DeepSeek, 通义, 文心一言, Kimi, 豆包]}
+    when: {proc: [chrome.exe, msedge.exe, firefox.exe, brave.exe], title_contains: [ChatGPT, Claude, Gemini, DeepSeek, 通义, 文心一言, Kimi, 豆包]}
     then: {category: learning, weight: 0.6, activity: 在问 AI}
 
   - id: ai_gemini_app
@@ -75,30 +75,20 @@ rules:
     when: {proc: [BongoCat.exe]}
     then: {category: system, weight: 0.6, activity: 桌面挂件}
 
-  - id: game_launcher
-    note: 游戏启动器（鸣潮等）；模型对它的判断不稳定，直接按娱乐算
+  - id: game_launcher_main
+    note: 常见独立游戏启动器；模型对启动器画面判断不稳定，直接按娱乐算
     when: {proc: [launcher_main.exe]}
-    then: {category: entertainment, weight: 0.85, activity: 在玩游戏}
-
-  - id: game_wuthering
-    note: 鸣潮的游戏本体（虚幻引擎打包出的进程，和启动器不是一个）
-    when: {proc: [Client-Win64-Shipping.exe], title_contains: [鸣潮]}
-    then: {category: entertainment, weight: 0.9, activity: 在玩鸣潮}
+    then: {category: entertainment, weight: 0.85, activity: 在游戏启动器}
 
   - id: game_ue_generic
-    note: 所有虚幻引擎打包的游戏都用 *-Win64-Shipping.exe 这个进程名
+    note: 虚幻引擎打包的游戏常用 *-Win64-Shipping.exe 进程名
     when: {proc_contains: ["-Win64-Shipping.exe", "-Win64-Shipping-Win64"]}
-    then: {category: entertainment, weight: 0.75, activity: 在玩游戏}
+    then: {category: entertainment, weight: 0.8, activity: 在玩游戏}
 
   - id: game_via_launcher
     note: Steam / Epic / 暴雪 / WeGame 启动的游戏——进程名是游戏自己的，只能看父进程
     when: {parent_contains: [steam.exe, steamwebhelper.exe, epicgameslauncher.exe, battle.net.exe, wegame.exe, riotclientservices.exe, origin.exe, ubisoftconnect.exe]}
     then: {category: entertainment, weight: 0.8, activity: 在玩游戏}
-
-  - id: game_maitetsu
-    note: 爱上火车（Maitetsu Last Run）——视觉小说，画面像动漫但确实是游戏
-    when: {proc_contains: ["Maitetsu"]}
-    then: {category: entertainment, weight: 0.9, activity: 在玩《爱上火车》}
 
   # ---------------------------------------------------------------- 办公
   - id: office_readonly_admin
@@ -169,11 +159,6 @@ rules:
     when: {proc: [chrome.exe, msedge.exe, firefox.exe, brave.exe], title_contains: [时间账单, 每周汇总, 本月汇总]}
     then: {category: shallow_work, weight: 0.6, activity: 在看时间账单}
 
-  - id: browser_project
-    note: 常开的项目协作站点（标题里带项目名，规则不认识就会掉进 browser_generic）
-    when: {proc: [chrome.exe, msedge.exe, firefox.exe, brave.exe], title_contains: [智项协同]}
-    then: {category: shallow_work, weight: 0.8, activity: 在看项目页面}
-
   - id: browser_local
     note: 本地服务/自建页面（localhost、127.0.0.1），一般是自己在调试或跑本地工具
     when: {proc: [chrome.exe, msedge.exe, firefox.exe, brave.exe], title_contains: [localhost, 127.0.0.1]}
@@ -200,11 +185,11 @@ rules:
     then: {category: learning, weight: 0.8, activity: 在查 ComfyUI 文档}
 
   - id: browser_github
-    note: GitHub 的仓库页——标题常是 owner/repo（也可能是「美咲朝日/夕光」这种中文名）
+    note: GitHub 仓库与代码页面（需含 GitHub 标识或标准 owner/repo 仓库标题，避免普通斜杠误判）
     when:
       proc: [chrome.exe, msedge.exe, firefox.exe, brave.exe]
-      title_regex: "(^|[ ·])[A-Za-z\\u4e00-\\u9fa5][\\w\\u4e00-\\u9fa5.-]*/[\\w\\u4e00-\\u9fa5.-]+"
-    then: {category: deep_work, weight: 0.85, activity: 在 GitHub 上干活}
+      title_regex: "(^|[ ·-])[A-Za-z][\\w.-]{1,38}/[\\w.-]{1,80}(\\s*[:·-]|\\s*GitHub)"
+    then: {category: deep_work, weight: 0.88, activity: 在 GitHub 上干活}
 
   - id: browser_github_ui
     note: GitHub 的设置 / PR / Issue 这类页面，标题里没有仓库全名
@@ -230,9 +215,9 @@ rules:
     then: {category: entertainment, weight: 0.95, activity: 在游戏平台}
 
   - id: game_fullscreen
-    note: 全屏独占游戏的典型特征
+    note: 游戏引擎运行窗口特征（权重低于文档/开发网页规则，避免误伤引擎文档）
     when: {title_contains: [DirectX, "- Unity", "Unreal Engine"]}
-    then: {category: entertainment, weight: 0.9, activity: 在玩游戏}
+    then: {category: entertainment, weight: 0.65, activity: 在玩游戏}
 
   - id: media_player
     note: 本地播放器

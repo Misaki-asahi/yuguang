@@ -148,9 +148,12 @@ def day_bounds(day: str) -> tuple[int, int]:
 
 class Store:
     def __init__(self, path: Path | str | None = None):
-        config.ensure_dirs()
+        if path is None:
+            config.ensure_dirs()
         self.path = Path(path or config.DB_PATH)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
+        self._analysis_version = 0
         self.conn = sqlite3.connect(str(self.path), check_same_thread=False, timeout=10)
         self.conn.row_factory = sqlite3.Row
         with self._lock:
@@ -285,12 +288,25 @@ class Store:
         """演示数据与补跑用：一次事务写多行，避免逐条 commit。"""
         if not rows:
             return 0
-        fixed = [tuple(r) + (1,) * (8 - len(r)) for r in rows]   # 补齐 settled 列
+        # 严格按列语义缺省：shot=None, dhash=None, idle=0, sensitive=0, settled=1, parent=""
+        defaults = (None, None, 0, 0, 1, "")
+        fixed = []
+        for r in rows:
+            lst = list(r)
+            if len(lst) > 4 and isinstance(lst[4], int):
+                lst[4] = self._s64(lst[4])
+            while len(lst) < 9:
+                lst.append(defaults[len(lst) - 3] if len(lst) >= 3 else "")
+            fixed.append(tuple(lst[:9]))
         with self._lock:
-            self.conn.executemany(
-                "INSERT INTO sample(ts, proc, title, shot, dhash, idle, sensitive, settled)"
-                " VALUES(?,?,?,?,?,?,?,?)", fixed)
-            self.conn.commit()
+            try:
+                self.conn.executemany(
+                    "INSERT INTO sample(ts, proc, title, shot, dhash, idle, sensitive, settled, parent)"
+                    " VALUES(?,?,?,?,?,?,?,?,?)", fixed)
+                self.conn.commit()
+            except Exception:
+                self.conn.rollback()
+                raise
         return len(rows)
 
     def clear_day(self, day: str) -> None:
@@ -326,20 +342,83 @@ class Store:
         return int(row["c"]) if row else 0
 
     # ------------------------------------------------------------ analysis
+    @property
+    def analysis_version(self) -> int:
+        with self._lock:
+            return self._analysis_version
+
+    @staticmethod
+    def _trim_against_ranges(rows: list[dict], ranges: list[tuple[int, int]]) -> list[dict]:
+        if not ranges:
+            return list(rows)
+        kept = list(rows)
+        for ps, pe in sorted(ranges):
+            if pe <= ps:
+                continue
+            next_kept: list[dict] = []
+            for r in kept:
+                rs, re_ = int(r["start_ts"]), int(r["end_ts"])
+                if re_ <= ps or rs >= pe:
+                    next_kept.append(r)
+                    continue
+                if rs < ps:
+                    next_kept.append({**r, "end_ts": ps})
+                if re_ > pe:
+                    next_kept.append({**r, "start_ts": pe})
+            kept = next_kept
+        return kept
+
     def insert_analysis(self, batch_id: str, rows: list[dict]) -> None:
         now = int(time.time())
         with self._lock:
-            for r in rows:
-                self.conn.execute(
-                    "INSERT INTO analysis(batch_id, date, start_ts, end_ts, activity,"
-                    " category, on_task, confidence, evidence, source, created_ts)"
-                    " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                    (batch_id, day_of(r["start_ts"]), int(r["start_ts"]),
-                     int(r["end_ts"]), r.get("activity", ""), r["category"],
-                     r.get("on_task"), float(r.get("confidence", 0)),
-                     r.get("evidence", ""), r.get("source", "rules"), now),
-                )
-            self.conn.commit()
+            try:
+                for r in rows:
+                    self.conn.execute(
+                        "INSERT INTO analysis(batch_id, date, start_ts, end_ts, activity,"
+                        " category, on_task, confidence, evidence, source, created_ts)"
+                        " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                        (batch_id, day_of(r["start_ts"]), int(r["start_ts"]),
+                         int(r["end_ts"]), r.get("activity", ""), r["category"],
+                         r.get("on_task"), float(r.get("confidence", 0)),
+                         r.get("evidence", ""), r.get("source", "rules"), now),
+                    )
+                self._analysis_version += 1
+                self.conn.commit()
+            except Exception:
+                self.conn.rollback()
+                raise
+
+    def insert_analysis_trimming_locked(
+        self, batch_id: str, rows: list[dict], ws: int, we: int
+    ) -> None:
+        """在事务锁内重新读取当前最新的受保护区间并裁剪新段后再写入，杜绝并发覆盖或重叠双行。"""
+        now = int(time.time())
+        with self._lock:
+            try:
+                locked = self.conn.execute(
+                    "SELECT start_ts, end_ts FROM analysis WHERE start_ts < ? AND end_ts > ?"
+                    " AND (COALESCE(source,'') IN ('user_rules', 'manual', 'sensitive')"
+                    "      OR COALESCE(activity,'') LIKE '敏感窗口%'"
+                    "      OR COALESCE(activity,'') = '（个人习惯）')",
+                    (int(we), int(ws)),
+                ).fetchall()
+                prot_ranges = [(int(r["start_ts"]), int(r["end_ts"])) for r in locked]
+                trimmed = self._trim_against_ranges(rows, prot_ranges)
+                for r in trimmed:
+                    self.conn.execute(
+                        "INSERT INTO analysis(batch_id, date, start_ts, end_ts, activity,"
+                        " category, on_task, confidence, evidence, source, created_ts)"
+                        " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                        (batch_id, day_of(r["start_ts"]), int(r["start_ts"]),
+                         int(r["end_ts"]), r.get("activity", ""), r["category"],
+                         r.get("on_task"), float(r.get("confidence", 0)),
+                         r.get("evidence", ""), r.get("source", "rules"), now),
+                    )
+                self._analysis_version += 1
+                self.conn.commit()
+            except Exception:
+                self.conn.rollback()
+                raise
 
     def analyses(self, day: str) -> list[sqlite3.Row]:
         with self._lock:
@@ -348,48 +427,144 @@ class Store:
             ))
 
     def analysis_window(self, ws: int, we: int) -> list[sqlite3.Row]:
-        """某个批次窗口里的分析行（补洞前后对比用）。"""
+        """某个批次窗口里以 start_ts 落入的分析行（补洞前后对比用）。"""
         with self._lock:
             return list(self.conn.execute(
                 "SELECT * FROM analysis WHERE start_ts >= ? AND start_ts < ?"
                 " ORDER BY start_ts", (int(ws), int(we))))
 
-    def restore_analysis(self, ws: int, we: int, rows: list) -> None:
-        """把窗口里的分析行整体换回旧的那份（补洞没变好时回滚）。"""
+    def analysis_overlapping(self, ws: int, we: int) -> list[sqlite3.Row]:
+        """与 [ws, we) 存在任意区间重叠的分析行（含跨窗口起点的保护段，供防泄漏与防覆盖查询）。"""
         with self._lock:
-            self.conn.execute(
-                "DELETE FROM analysis WHERE start_ts >= ? AND start_ts < ?",
-                (int(ws), int(we)))
-            for r in rows:
+            return list(self.conn.execute(
+                "SELECT * FROM analysis WHERE start_ts < ? AND end_ts > ?"
+                " ORDER BY start_ts", (int(we), int(ws))))
+
+    def restore_analysis(self, ws: int, we: int, rows: list) -> None:
+        """把窗口里的分析行整体换回旧的那份（仅用于单线程整日回滚）。"""
+        with self._lock:
+            try:
                 self.conn.execute(
-                    "INSERT INTO analysis(batch_id, date, start_ts, end_ts, activity, category,"
-                    " on_task, confidence, evidence, source, created_ts)"
-                    " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                    (r["batch_id"], r["date"], r["start_ts"], r["end_ts"], r["activity"],
-                     r["category"], r["on_task"], r["confidence"], r["evidence"],
-                     r["source"], r["created_ts"]))
-            self.conn.commit()
+                    "DELETE FROM analysis WHERE start_ts >= ? AND start_ts < ?",
+                    (int(ws), int(we)))
+                for r in rows:
+                    self.conn.execute(
+                        "INSERT INTO analysis(batch_id, date, start_ts, end_ts, activity, category,"
+                        " on_task, confidence, evidence, source, created_ts)"
+                        " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                        (r["batch_id"], r["date"], r["start_ts"], r["end_ts"], r["activity"],
+                         r["category"], r["on_task"], r["confidence"], r["evidence"],
+                         r["source"], r["created_ts"]))
+                self._analysis_version += 1
+                self.conn.commit()
+            except Exception:
+                self.conn.rollback()
+                raise
+
+    def restore_analysis_preserving_locked(self, ws: int, we: int, rows: list) -> None:
+        """并发安全回写：仅替换窗口内非受保护行，保留事务时刻最新写入的 manual/user_rules/sensitive 行。"""
+        locked_srcs = ("user_rules", "manual", "sensitive")
+        with self._lock:
+            try:
+                live_locked = self.conn.execute(
+                    "SELECT start_ts, end_ts FROM analysis WHERE start_ts < ? AND end_ts > ?"
+                    " AND (COALESCE(source,'') IN ('user_rules', 'manual', 'sensitive')"
+                    "      OR COALESCE(activity,'') LIKE '敏感窗口%'"
+                    "      OR COALESCE(activity,'') = '（个人习惯）')",
+                    (int(we), int(ws)),
+                ).fetchall()
+                prot_ranges = [(int(r["start_ts"]), int(r["end_ts"])) for r in live_locked]
+                self.conn.execute(
+                    "DELETE FROM analysis WHERE start_ts >= ? AND start_ts < ?"
+                    " AND COALESCE(source,'') NOT IN ('user_rules', 'manual', 'sensitive')"
+                    " AND COALESCE(activity,'') NOT LIKE '敏感窗口%'"
+                    " AND COALESCE(activity,'') <> '（个人习惯）'",
+                    (int(ws), int(we)),
+                )
+                non_locked = [
+                    dict(r) for r in rows
+                    if (r["source"] or "") not in locked_srcs
+                    and "敏感窗口" not in str(r["activity"] or "")
+                    and str(r["activity"] or "") != "（个人习惯）"
+                ]
+                trimmed = self._trim_against_ranges(non_locked, prot_ranges)
+                for r in trimmed:
+                    self.conn.execute(
+                        "INSERT INTO analysis(batch_id, date, start_ts, end_ts, activity, category,"
+                        " on_task, confidence, evidence, source, created_ts)"
+                        " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                        (r["batch_id"], r["date"], r["start_ts"], r["end_ts"], r["activity"],
+                         r["category"], r["on_task"], r["confidence"], r["evidence"],
+                         r["source"], r["created_ts"]))
+                self._analysis_version += 1
+                self.conn.commit()
+            except Exception:
+                self.conn.rollback()
+                raise
 
     def last_batch_end(self) -> int:
         with self._lock:
-            row = self.conn.execute("SELECT MAX(end_ts) m FROM analysis").fetchone()
+            now_cap = int(time.time()) + 300
+            row = self.conn.execute(
+                "SELECT MAX(end_ts) m FROM analysis WHERE end_ts <= ?", (now_cap,)
+            ).fetchone()
         return int(row["m"] or 0)
 
     # ------------------------------------------------------------ block
-    def replace_blocks(self, day: str, blocks: list[dict]) -> None:
+    def replace_blocks(
+        self, day: str, blocks: list[dict], expected_version: int | None = None
+    ) -> bool:
+        """重建当天时间块：对 (start_ts, end_ts) 相同的块原地更新以保持 id 稳定。
+
+        传入 expected_version 时采用乐观锁：若并发人工纠错已推进版本号，放弃本次旧快照写入并返回 False。
+        """
         with self._lock:
-            self.conn.execute("DELETE FROM block WHERE date = ?", (day,))
-            for b in blocks:
-                self.conn.execute(
-                    "INSERT INTO block(date, start_ts, end_ts, category, activity,"
-                    " on_task, confidence, shot_ref, shot_ts, shot_proc)"
-                    " VALUES(?,?,?,?,?,?,?,?,?,?)",
-                    (day, int(b["start_ts"]), int(b["end_ts"]), b["category"],
-                     b.get("activity", ""), b.get("on_task"),
-                     float(b.get("confidence", 0) or 0), b.get("shot_ref"),
-                     b.get("shot_ts"), b.get("shot_proc")),
-                )
-            self.conn.commit()
+            if expected_version is not None and self._analysis_version != expected_version:
+                return False
+            try:
+                existing = self.conn.execute(
+                    "SELECT id, start_ts, end_ts FROM block WHERE date = ? ORDER BY id",
+                    (day,),
+                ).fetchall()
+                by_range: dict[tuple[int, int], list[int]] = {}
+                for r in existing:
+                    by_range.setdefault((int(r["start_ts"]), int(r["end_ts"])), []).append(int(r["id"]))
+
+                kept_ids: set[int] = set()
+                for b in blocks:
+                    st, et = int(b["start_ts"]), int(b["end_ts"])
+                    reuse = by_range.get((st, et))
+                    if reuse:
+                        bid = reuse.pop(0)
+                        kept_ids.add(bid)
+                        self.conn.execute(
+                            "UPDATE block SET category=?, activity=?, on_task=?, confidence=?,"
+                            " shot_ref=?, shot_ts=?, shot_proc=? WHERE id=?",
+                            (b["category"], b.get("activity", ""), b.get("on_task"),
+                             float(b.get("confidence", 0) or 0), b.get("shot_ref"),
+                             b.get("shot_ts"), b.get("shot_proc"), bid),
+                        )
+                    else:
+                        cur = self.conn.execute(
+                            "INSERT INTO block(date, start_ts, end_ts, category, activity,"
+                            " on_task, confidence, shot_ref, shot_ts, shot_proc)"
+                            " VALUES(?,?,?,?,?,?,?,?,?,?)",
+                            (day, st, et, b["category"],
+                             b.get("activity", ""), b.get("on_task"),
+                             float(b.get("confidence", 0) or 0), b.get("shot_ref"),
+                             b.get("shot_ts"), b.get("shot_proc")),
+                        )
+                        if cur.lastrowid:
+                            kept_ids.add(int(cur.lastrowid))
+
+                for r in existing:
+                    if int(r["id"]) not in kept_ids:
+                        self.conn.execute("DELETE FROM block WHERE id = ?", (int(r["id"]),))
+                self.conn.commit()
+                return True
+            except Exception:
+                self.conn.rollback()
+                raise
 
     def blocks(self, day: str) -> list[sqlite3.Row]:
         with self._lock:
@@ -401,6 +576,14 @@ class Store:
         with self._lock:
             return self.conn.execute(
                 "SELECT * FROM block WHERE id = ? LIMIT 1", (int(block_id),)
+            ).fetchone()
+
+    def block_by_range(self, day: str, start_ts: int, end_ts: int) -> sqlite3.Row | None:
+        """按稳定的 (date, start_ts, end_ts) 查找时间块，不依赖易变自增 id。"""
+        with self._lock:
+            return self.conn.execute(
+                "SELECT * FROM block WHERE date = ? AND start_ts = ? AND end_ts = ? LIMIT 1",
+                (day, int(start_ts), int(end_ts)),
             ).fetchone()
 
     def recent_days(self, limit: int = 7) -> list[str]:
@@ -432,16 +615,34 @@ class Store:
             ).fetchone()
 
     def is_protected_range(self, day: str, start_ts: int, end_ts: int) -> bool:
-        """该时间段是否包含个人规则、手工纠错或敏感窗口（严禁再送云端模型或被覆盖）。"""
+        """该时间段是否包含个人规则、手工纠错或敏感窗口（按时间戳重叠查询，含跨零点保护段）。"""
         with self._lock:
             row = self.conn.execute(
-                "SELECT 1 FROM analysis WHERE date = ? AND start_ts < ? AND end_ts > ?"
-                " AND (source IN ('user_rules', 'manual', 'sensitive')"
-                "      OR activity LIKE '敏感窗口%' OR activity = '（个人习惯）')"
+                "SELECT 1 FROM analysis WHERE start_ts < ? AND end_ts > ?"
+                " AND (COALESCE(source,'') IN ('user_rules', 'manual', 'sensitive')"
+                "      OR COALESCE(activity,'') LIKE '敏感窗口%' OR COALESCE(activity,'') = '（个人习惯）')"
                 " LIMIT 1",
-                (day, int(end_ts), int(start_ts)),
+                (int(end_ts), int(start_ts)),
             ).fetchone()
         return row is not None
+
+    def is_sensitive_range(self, day: str, start_ts: int, end_ts: int) -> bool:
+        """该时间段是否属于敏感窗口（禁止人工修改分类或写入校准集，含跨零点敏感段）。"""
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT 1 FROM analysis WHERE start_ts < ? AND end_ts > ?"
+                " AND (COALESCE(source,'') = 'sensitive' OR COALESCE(activity,'') LIKE '敏感窗口%')"
+                " LIMIT 1",
+                (int(end_ts), int(start_ts)),
+            ).fetchone()
+            if row is not None:
+                return True
+            brow = self.conn.execute(
+                "SELECT 1 FROM block WHERE date = ? AND start_ts = ? AND end_ts = ?"
+                " AND COALESCE(activity,'') LIKE '敏感窗口%' LIMIT 1",
+                (day, int(start_ts), int(end_ts)),
+            ).fetchone()
+        return brow is not None
 
     def set_block_category(
         self,
@@ -450,73 +651,247 @@ class Store:
         on_task="auto",
         activity: str | None = None,
         evidence: str | None = None,
-    ) -> None:
-        """改一个时间块的分类：同步重算 on_task、提升置信度并标记 manual，防止复核覆盖。"""
+        source: str = "manual",
+        confidence: float = 1.0,
+        expected_range: tuple[int, int] | None = None,
+        skip_locked: bool = False,
+    ) -> bool:
+        """改一个时间块的分类：同步重算 on_task、修正矛盾活动文案并标记来源。
+
+        自动复核链路传入 skip_locked=True：在事务锁内二次校验若存在人工纠错/个人规则/敏感段，
+        立即放弃写入返回 False，杜绝并发覆盖人工纠错。
+        """
         from .. import goalkind
         from ..analyze import aggregate
 
         with self._lock:
-            row = self.conn.execute(
-                "SELECT date, start_ts, end_ts, activity, on_task FROM block WHERE id=?",
-                (int(block_id),),
-            ).fetchone()
-            if row is None:
-                return
-            st, et = int(row["start_ts"]), int(row["end_ts"])
-            old_act = str(row["activity"] or "")
-            new_act = activity if activity is not None else (
-                f"人工修正：{aggregate.label(category)}"
-                if (not old_act or old_act in ("未识别", "（个人习惯）"))
-                else old_act
-            )
-            if on_task == "auto":
-                goal_row = self.conn.execute(
-                    "SELECT * FROM goal WHERE date=? AND started_ts <= ?"
-                    " ORDER BY started_ts DESC, id DESC LIMIT 1",
-                    (row["date"], st),
+            try:
+                row = self.conn.execute(
+                    "SELECT id, date, start_ts, end_ts, category, activity, on_task"
+                    " FROM block WHERE id=?",
+                    (int(block_id),),
                 ).fetchone()
-                if not goal_row:
-                    new_ot = None
-                elif category not in aggregate.PRODUCTIVE and category not in aggregate.CONSUMING:
+                if row is None:
+                    return False
+                st, et = int(row["start_ts"]), int(row["end_ts"])
+                if expected_range is not None and (st, et) != (int(expected_range[0]), int(expected_range[1])):
+                    return False
+                # 敏感段严禁被修改，避免出现块与 analysis 不一致、下次重建又回弹
+                old_act_chk = str(row["activity"] or "")
+                if "敏感窗口" in old_act_chk:
+                    return False
+                sens = self.conn.execute(
+                    "SELECT 1 FROM analysis WHERE date=? AND start_ts < ? AND end_ts > ?"
+                    " AND (COALESCE(source,'') = 'sensitive' OR COALESCE(activity,'') LIKE '敏感窗口%') LIMIT 1",
+                    (row["date"], et, st),
+                ).fetchone()
+                if sens is not None:
+                    return False
+                if skip_locked:
+                    locked = self.conn.execute(
+                        "SELECT 1 FROM analysis WHERE date=? AND start_ts < ? AND end_ts > ?"
+                        " AND (COALESCE(source,'') IN ('user_rules', 'manual', 'sensitive')"
+                        "      OR COALESCE(activity,'') LIKE '敏感窗口%'"
+                        "      OR COALESCE(activity,'') = '（个人习惯）') LIMIT 1",
+                        (row["date"], et, st),
+                    ).fetchone()
+                    if locked is not None:
+                        return False
+                old_cat = str(row["category"] or "")
+                old_act = str(row["activity"] or "")
+                if activity is not None:
+                    new_act = str(activity)
+                elif category != old_cat or not old_act or old_act in ("未识别", "（个人习惯）"):
+                    prefix = "人工修正：" if source == "manual" else ""
+                    new_act = f"{prefix}{aggregate.label(category)}"
+                else:
+                    new_act = old_act
+
+                if on_task == "auto":
+                    goal_row = self.conn.execute(
+                        "SELECT * FROM goal WHERE date=? AND started_ts <= ?"
+                        " ORDER BY started_ts DESC, id DESC LIMIT 1",
+                        (row["date"], st),
+                    ).fetchone()
+                    if not goal_row:
+                        new_ot = None
+                    elif category not in aggregate.PRODUCTIVE and category not in aggregate.CONSUMING:
+                        new_ot = None
+                    else:
+                        gk = goal_row["kind"] if "kind" in goal_row.keys() else "auto"
+                        new_ot = 1 if goalkind.allows(gk, goal_row["text"], category) else 0
+                elif on_task is None:
                     new_ot = None
                 else:
-                    gk = goal_row["kind"] if "kind" in goal_row.keys() else "auto"
-                    new_ot = 1 if goalkind.allows(gk, goal_row["text"], category) else 0
-            elif on_task is None:
-                new_ot = None
-            else:
-                new_ot = 1 if bool(on_task) else 0
+                    new_ot = 1 if bool(on_task) else 0
 
-            ev_txt = evidence if evidence is not None else f"人工修正为「{aggregate.label(category)}」"
-            self.conn.execute(
-                "UPDATE block SET category=?, activity=?, on_task=?, confidence=1.0 WHERE id=?",
-                (category, new_act, new_ot, int(block_id)),
-            )
-            self.conn.execute(
-                "UPDATE analysis SET category=?, activity=?, on_task=?, confidence=1.0,"
-                " source='manual', evidence=? WHERE start_ts < ? AND end_ts > ?",
-                (category, new_act, new_ot, ev_txt, et, st),
-            )
-            self.conn.commit()
+                conf_val = max(0.0, min(1.0, float(confidence)))
+                ev_txt = evidence if evidence is not None else (
+                    f"人工修正为「{aggregate.label(category)}」" if source == "manual"
+                    else f"更新为「{aggregate.label(category)}」"
+                )
+                self.conn.execute(
+                    "UPDATE block SET category=?, activity=?, on_task=?, confidence=? WHERE id=?",
+                    (category, new_act, new_ot, conf_val, int(block_id)),
+                )
+                # 仅修改本块重叠的允许更新 analysis 行，严禁改写敏感段（自动复核同时排除锁定段）
+                where_src = (
+                    "COALESCE(source,'') NOT IN ('user_rules', 'manual', 'sensitive')"
+                    if skip_locked
+                    else "COALESCE(source,'') <> 'sensitive'"
+                )
+                self.conn.execute(
+                    "UPDATE analysis SET category=?, activity=?, on_task=?, confidence=?,"
+                    f" source=?, evidence=? WHERE date=? AND start_ts < ? AND end_ts > ? AND {where_src}",
+                    (category, new_act, new_ot, conf_val, source, ev_txt, row["date"], et, st),
+                )
+                self._analysis_version += 1
+                self.conn.commit()
+                return True
+            except Exception:
+                self.conn.rollback()
+                raise
+
+    def set_block_category_by_range(
+        self,
+        day: str,
+        start_ts: int,
+        end_ts: int,
+        category: str,
+        on_task="auto",
+        activity: str | None = None,
+        evidence: str | None = None,
+        source: str = "manual",
+        confidence: float = 1.0,
+        skip_locked: bool = False,
+    ) -> bool:
+        """按稳定的 (day, start_ts, end_ts) 改分类，避免并发 rebuild 重排 id 导致错位。"""
+        row = self.block_by_range(day, start_ts, end_ts)
+        if row is None:
+            return False
+        return self.set_block_category(
+            int(row["id"]),
+            category,
+            on_task=on_task,
+            activity=activity,
+            evidence=evidence,
+            source=source,
+            confidence=confidence,
+            expected_range=(int(start_ts), int(end_ts)),
+            skip_locked=skip_locked,
+        )
+
+    def set_block_on_task_manual(
+        self, day: str, start_ts: int, end_ts: int, on_task: bool | None
+    ) -> bool:
+        """人工只校准「符合当时目标」时精确更新单个非 gap、非敏感时间块的 on_task。"""
+        with self._lock:
+            try:
+                sens = self.conn.execute(
+                    "SELECT 1 FROM analysis WHERE date=? AND start_ts < ? AND end_ts > ?"
+                    " AND (source = 'sensitive' OR activity LIKE '敏感窗口%') LIMIT 1",
+                    (day, int(end_ts), int(start_ts)),
+                ).fetchone()
+                if sens is not None:
+                    return False
+                ot_val = None if on_task is None else (1 if bool(on_task) else 0)
+                cur = self.conn.execute(
+                    "UPDATE block SET on_task=? WHERE date=? AND start_ts=? AND end_ts=?"
+                    " AND category <> 'gap' AND activity NOT LIKE '敏感窗口%'",
+                    (ot_val, day, int(start_ts), int(end_ts)),
+                )
+                if cur.rowcount:
+                    self.conn.execute(
+                        "UPDATE analysis SET on_task=?,"
+                        " source=CASE WHEN COALESCE(source,'')='user_rules' THEN 'user_rules' ELSE 'manual' END"
+                        " WHERE date=? AND start_ts < ? AND end_ts > ?"
+                        " AND COALESCE(source,'') <> 'sensitive'"
+                        " AND COALESCE(activity,'') NOT LIKE '敏感窗口%'",
+                        (ot_val, day, int(end_ts), int(start_ts)),
+                    )
+                self._analysis_version += 1
+                self.conn.commit()
+                return cur.rowcount > 0
+            except Exception:
+                self.conn.rollback()
+                raise
+
+    def set_block_on_task_exact(self, day: str, start_ts: int, end_ts: int, on_task: bool) -> int:
+        """目标语义匹配用：仅精确更新指定非 gap、非受保护时间块的 on_task。"""
+        with self._lock:
+            try:
+                prot = self.conn.execute(
+                    "SELECT 1 FROM analysis WHERE date = ? AND start_ts < ? AND end_ts > ?"
+                    " AND (COALESCE(source,'') IN ('user_rules', 'manual', 'sensitive')"
+                    "      OR COALESCE(activity,'') LIKE '敏感窗口%'"
+                    "      OR COALESCE(activity,'') = '（个人习惯）') LIMIT 1",
+                    (day, int(end_ts), int(start_ts)),
+                ).fetchone()
+                if prot is not None:
+                    return 0
+                cur = self.conn.execute(
+                    "UPDATE block SET on_task=? WHERE date=? AND start_ts=? AND end_ts=?"
+                    " AND category <> 'gap'",
+                    (1 if on_task else 0, day, int(start_ts), int(end_ts)),
+                )
+                if cur.rowcount:
+                    self.conn.execute(
+                        "UPDATE analysis SET on_task=? WHERE date=? AND start_ts < ? AND end_ts > ?"
+                        " AND COALESCE(source,'') NOT IN ('user_rules', 'manual', 'sensitive')",
+                        (1 if on_task else 0, day, int(end_ts), int(start_ts)),
+                    )
+                    self._analysis_version += 1
+                self.conn.commit()
+                return cur.rowcount
+            except Exception:
+                self.conn.rollback()
+                raise
 
     def set_block_on_task(self, start_ts: int, end_ts: int, on_task: bool) -> int:
-        """目标语义匹配用：把某段时间块的 on_task 改成模型判断的结果。"""
+        """兼容旧签名：按范围更新非 gap、非受保护块的 on_task。"""
         with self._lock:
-            cur = self.conn.execute(
-                "UPDATE block SET on_task=? WHERE start_ts>=? AND start_ts<?",
-                (1 if on_task else 0, int(start_ts), int(end_ts)))
-            self.conn.execute(
-                "UPDATE analysis SET on_task=? WHERE start_ts>=? AND start_ts<?",
-                (1 if on_task else 0, int(start_ts), int(end_ts)))
-            self.conn.commit()
-            return cur.rowcount
+            try:
+                day = day_of(int(start_ts))
+                rows = self.conn.execute(
+                    "SELECT id, start_ts, end_ts FROM block"
+                    " WHERE date=? AND start_ts>=? AND start_ts<? AND category <> 'gap'",
+                    (day, int(start_ts), int(end_ts)),
+                ).fetchall()
+                updated = 0
+                for r in rows:
+                    st, et = int(r["start_ts"]), int(r["end_ts"])
+                    prot = self.conn.execute(
+                        "SELECT 1 FROM analysis WHERE date=? AND start_ts < ? AND end_ts > ?"
+                        " AND (source IN ('user_rules', 'manual', 'sensitive')"
+                        "      OR activity LIKE '敏感窗口%' OR activity = '（个人习惯）') LIMIT 1",
+                        (day, et, st),
+                    ).fetchone()
+                    if prot is not None:
+                        continue
+                    cur = self.conn.execute(
+                        "UPDATE block SET on_task=? WHERE id=?",
+                        (1 if on_task else 0, int(r["id"])),
+                    )
+                    self.conn.execute(
+                        "UPDATE analysis SET on_task=? WHERE date=? AND start_ts < ? AND end_ts > ?"
+                        " AND source NOT IN ('user_rules', 'manual', 'sensitive')",
+                        (1 if on_task else 0, day, et, st),
+                    )
+                    updated += cur.rowcount
+                self.conn.commit()
+                return updated
+            except Exception:
+                self.conn.rollback()
+                raise
 
     def dominant_window(self, start_ts: int, end_ts: int) -> tuple[str, str, int]:
-        """这段时间里出现最多的 (进程, 标题, 次数)——纠错生成规则用。"""
+        """这段时间里出现最多的非空闲非敏感 (进程, 标题, 次数)——纠错生成规则用。"""
         with self._lock:
             rows = list(self.conn.execute(
                 "SELECT proc, title, COUNT(*) c FROM sample"
-                " WHERE ts>=? AND ts<? AND proc IS NOT NULL AND proc<>''"
+                " WHERE ts>=? AND ts<? AND idle=0 AND sensitive=0"
+                " AND proc IS NOT NULL AND proc<>''"
+                " AND (title IS NULL OR title<>'<sensitive>')"
                 " GROUP BY proc, title ORDER BY c DESC LIMIT 1",
                 (int(start_ts), int(end_ts))))
         if not rows:
@@ -606,11 +981,11 @@ class Store:
 
     # ------------------------------------------------------------ intervention
     def add_intervention(self, level: int, rule_id: str, reason: str,
-                         action: str = "") -> None:
+                         action: str = "", ts: int | None = None) -> None:
         self._exec(
             "INSERT INTO intervention(ts, level, rule_id, reason, action)"
             " VALUES(?,?,?,?,?)",
-            (int(time.time()), int(level), rule_id, reason, action))
+            (int(time.time() if ts is None else ts), int(level), rule_id, reason, action))
 
     def interventions(self, day: str) -> list[sqlite3.Row]:
         s, e = day_bounds(day)

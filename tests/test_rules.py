@@ -80,6 +80,9 @@ rules:
             with patch.object(config, "USER_RULES_PATH", Path(tmp) / "absent_user_rules.yaml"):
                 rs = RuleSet()
         self.assertGreaterEqual(len(rs.rules), 40)
+        # 规则 ID 不应重复，且所有默认规则权重与类别合法
+        ids = [r.get("id") for r in rs.rules]
+        self.assertEqual(len(ids), len(set(ids)), "默认规则表存在重复规则 id")
         for rule in rs.rules:
             then = rule["then"]
             cat = then.get("category")
@@ -93,16 +96,15 @@ rules:
         self.assertEqual(rs.classify("Qoder CN.exe", "Qoder CN").category, "deep_work")
         self.assertEqual(rs.classify("Foo-Win64-Shipping.exe", "").category, "entertainment")
         self.assertEqual(rs.classify("RandomGame.exe", "", parent="steam.exe").category, "entertainment")
-        self.assertEqual(rs.classify("Client-Win64-Shipping.exe", "鸣潮").category, "entertainment")
-        self.assertEqual(rs.classify("wps.exe", "[只读]参赛帖草稿.docx - WPS Office").category, "shallow_work")
+        self.assertEqual(rs.classify("wps.exe", "[只读]会议纪要.docx - WPS Office").category, "shallow_work")
         self.assertEqual(rs.classify("wps.exe", "请假条-模板.docx - WPS Office").category, "shallow_work")
-        self.assertEqual(rs.classify("wps.exe", "周报.docx - WPS Office").category, "deep_work")
+        self.assertEqual(rs.classify("wps.exe", "项目设计文档.docx - WPS Office").category, "deep_work")
         self.assertEqual(rs.classify("Weixin.exe", "微信").category, "life")
         self.assertEqual(rs.classify("WeChatAppEx.exe", "").category, "life")
         self.assertEqual(rs.classify("WXWork.exe", "企业微信").category, "shallow_work")
-        self.assertEqual(rs.classify("WorkBuddy.exe", "WorkBuddy").category, "shallow_work")
-        self.assertEqual(rs.classify("msedge.exe", "阿里云登录页 - Microsoft Edge").category, "shallow_work")
-        self.assertEqual(rs.classify("msedge.exe", "天池新建帖子-天池技术圈 - Microsoft Edge").category, "shallow_work")
+        self.assertEqual(rs.classify("msedge.exe", "阿里云控制台 - Microsoft Edge").category, "shallow_work")
+        self.assertEqual(rs.classify("msedge.exe", "openai/python: SDK - GitHub").category, "deep_work")
+        self.assertTrue(rs.classify("msedge.exe", "微信支付确认页面").sensitive)
         self.assertTrue(rs.is_volatile("Gemini.exe"))
         self.assertTrue(rs.is_volatile("Qoder CN.exe"))
 

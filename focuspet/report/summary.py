@@ -94,9 +94,11 @@ def _time(hh: int, mm: int):
 
 
 # ------------------------------------------------------------------ 汇总
-def _metrics_for(store, day: date) -> dict:
-    blocks = [dict(b) for b in store.blocks(day.isoformat())]
-    return aggregate.metrics(blocks), bool(blocks)
+def _metrics_for(store, day: date) -> tuple[dict, bool]:
+    day_str = day.isoformat()
+    blocks = [dict(b) for b in store.blocks(day_str)]
+    goal = store.goal_of_day(day_str) if hasattr(store, "goal_of_day") else None
+    return aggregate.metrics(blocks, has_goal=(goal is not None)), bool(blocks)
 
 
 def collect(store, start: date, end: date,
@@ -134,13 +136,19 @@ def collect(store, start: date, end: date,
         p_end = start - timedelta(days=1)
         p_start = p_end - timedelta(days=span - 1)
     prev_focus = 0.0
+    prev_tracked = False
     d = p_start
     while d <= p_end:
-        m, _ = _metrics_for(store, d)
-        prev_focus += m["focus_minutes"]
+        m, has_prev = _metrics_for(store, d)
+        if has_prev and m.get("goal_tracked"):
+            prev_tracked = True
+            prev_focus += m["focus_minutes"]
         d += timedelta(days=1)
 
-    best = max(active, key=lambda x: x["metrics"]["focus_minutes"], default=None)
+    if goal_tracked:
+        best = max(active, key=lambda x: x["metrics"]["focus_minutes"], default=None)
+    else:
+        best = max(active, key=lambda x: x["metrics"]["deep_minutes"], default=None)
     worst = max(active, key=lambda x: x["metrics"]["consumption_minutes"], default=None)
 
     elapsed = sum(1 for x in days if x["date"] <= ref_day)
@@ -152,7 +160,8 @@ def collect(store, start: date, end: date,
         "ratio": (productive / total_min) if total_min else 0.0,
         "daily_focus": (focus / len(active)) if active else 0.0,
         "by_category": by_cat,
-        "prev_focus": round(prev_focus, 1),
+        "prev_focus": round(prev_focus, 1) if prev_tracked else 0.0,
+        "prev_tracked": prev_tracked,
         "best": best, "worst": worst,
     }
 
@@ -160,7 +169,7 @@ def collect(store, start: date, end: date,
 # ------------------------------------------------------------------ 文案
 def _cmp_text(cur: float, prev: float, unit: str) -> str:
     if prev <= 0:
-        return "上一次没有可比数据"
+        return f"{unit}暂无可比数据"
     diff = cur - prev
     if abs(diff) < 10:
         return f"和{unit}基本持平"
@@ -198,7 +207,7 @@ def _cards(data: dict, kind: str) -> str:
     items = [
         focus_card,
         (cons_cls, aggregate.fmt_duration(data["consumption"]), "总消耗", "娱乐 + 无目的浏览"),
-        ("", f"{data['ratio'] * 100:.0f}%", "有效比", "生产性 ÷ 在电脑前"),
+        ("", f"{data['ratio'] * 100:.0f}%", "有效比", "工作与学习 ÷ 在电脑前"),
         ("", f"{data['switches']} 次", "切换次数", f"日均 {data['switches'] / max(1, data['active_days']):.0f} 次"),
         ("", f"{data['active_days']} 天", "有记录", f"共 {data['elapsed_days']} 天"),
     ]
@@ -224,31 +233,57 @@ def _period_nav_links(kind: str, current_key: str, today: date) -> str:
     if kind == "weekly":
         mk = month_key(today)
         if (reports_dir / f"monthly-{mk}.html").exists():
-            links.append(f'<a href="monthly-{_esc(mk)}.html">本月汇总</a>')
+            lbl = "本月汇总" if mk == month_key(date.today()) else f"{today.month}月汇总"
+            links.append(f'<a href="monthly-{_esc(mk)}.html">{lbl}</a>')
+    else:
+        wk_files = sorted(p.stem[len("weekly-"):] for p in reports_dir.glob("weekly-*.html"))
+        if wk_files:
+            links.append(f'<a href="weekly-{_esc(wk_files[-1])}.html">最近周报</a>')
     return "".join(links) if links else '<span class="tag-static">余光 · 本地汇总</span>'
 
 
-def _chart(data: dict, kind: str) -> str:
-    peak = max((x["metrics"]["focus_minutes"] + x["metrics"]["consumption_minutes"]
-                for x in data["days"]), default=0) or 1.0
+def _chart(data: dict, kind: str) -> tuple[str, str]:
+    raw_peak = max((x["metrics"]["focus_minutes"] + x["metrics"]["consumption_minutes"]
+                    for x in data["days"]), default=0.0)
+    peak = raw_peak if raw_peak > 0 else 1.0
+    peak_txt = f"峰值 {aggregate.fmt_duration(raw_peak)}" if raw_peak > 0 else "暂无数据"
+
+    total_days = len(data["days"])
     cols = []
-    for x in data["days"]:
+    for idx, x in enumerate(data["days"], 1):
         m = x["metrics"]
         f = m["focus_minutes"]
         c = m["consumption_minutes"]
-        fh = f / peak * 100
-        ch = c / peak * 100
+        total_fc = f + c
+        stack_h = (total_fc / peak * 100.0) if total_fc > 0 else 0.0
+        fh = (f / total_fc * 100.0) if total_fc > 0 else 0.0
+        ch = (c / total_fc * 100.0) if total_fc > 0 else 0.0
         label = WEEKDAY_CN[x["date"].weekday()] if kind == "weekly" else str(x["date"].day)
+        # 月报窄屏精准显示日期刻度：首日、末日，以及距离末日 >= 3 天的 5 的倍数（31 天时不显示 30，绝不碰撞）
+        show_lbl = (
+            kind == "weekly"
+            or idx == 1
+            or idx == total_days
+            or (idx % 5 == 0 and (total_days - idx) >= 3)
+        )
         cls = "col" + ("" if x["has"] else " empty")
-        tip = (f'{x["date"].strftime("%m-%d")} 专注 {aggregate.fmt_duration(f)}，'
-               f'消耗 {aggregate.fmt_duration(c)}')
+        f_tip = aggregate.fmt_duration(f) if m.get("goal_tracked", True) else "未统计"
+        tip = f'{x["date"].strftime("%m-%d")} 专注 {f_tip}，消耗 {aggregate.fmt_duration(c)}'
+        if total_fc > 0:
+            inner = (
+                f'<div class="bar-stack" style="height:{stack_h:.1f}%">'
+                + (f'<div class="seg focus" style="height:{fh:.1f}%"></div>' if f > 0 else "")
+                + (f'<div class="seg cons" style="height:{ch:.1f}%"></div>' if c > 0 else "")
+                + '</div>'
+            )
+        else:
+            inner = '<div class="bar-stack"><div class="seg empty-stub"></div></div>'
+        lbl_attr = ' data-show-lbl="1"' if show_lbl else ''
         cols.append(
-            f'<div class="{cls}" title="{_esc(tip)}" aria-label="{_esc(tip)}">'
-            f'<div class="bar">'
-            f'<div class="seg focus" style="height:{fh:.1f}%"></div>'
-            f'<div class="seg cons" style="height:{ch:.1f}%"></div>'
-            f'</div><div class="lbl">{label}</div></div>')
-    return "\n".join(cols)
+            f'<div class="{cls}"{lbl_attr} role="img" title="{_esc(tip)}" aria-label="{_esc(tip)}">'
+            f'<div class="bar">{inner}</div><div class="lbl">{label}</div></div>'
+        )
+    return "\n".join(cols), peak_txt
 
 
 def _categories(data: dict) -> str:
@@ -294,8 +329,9 @@ def _table(data: dict, kind: str, as_of: date | None = None) -> str:
             f'<td>{m["switches"]}</td><td>{m["effective_ratio"] * 100:.0f}%</td></tr>')
     if not rows:
         return '<p class="muted">这个周期还没有数据。</p>'
-    return ('<table><thead><tr><th>日期</th><th>专注</th><th>消耗</th>'
-            '<th>切换</th><th>有效比</th></tr></thead><tbody>'
+    return ('<table aria-label="逐日时间统计"><thead><tr>'
+            '<th scope="col">日期</th><th scope="col">专注</th><th scope="col">消耗</th>'
+            '<th scope="col">切换</th><th scope="col">有效比</th></tr></thead><tbody>'
             + "".join(rows) + "</tbody></table>")
 
 
@@ -318,20 +354,28 @@ def render_period(cfg: dict, store, kind: str = "weekly", today: date | None = N
 
     data = collect(store, start, end, kind=kind, as_of=today)
     best = data["best"]
-    best_text = ""
+    best_parts = []
     if best:
-        if best["metrics"].get("goal_tracked", True):
-            best_text = (f'最专注的一天是 {best["date"].strftime("%m-%d")}，'
-                         f'{aggregate.fmt_duration(best["metrics"]["focus_minutes"])}。')
+        if data.get("goal_tracked", True) and best["metrics"].get("focus_minutes", 0) > 0:
+            best_parts.append(
+                f'最专注的一天是 <span class="nw">{_esc(best["date"].strftime("%m-%d"))}，'
+                f'{_esc(aggregate.fmt_duration(best["metrics"]["focus_minutes"]))}。</span>'
+            )
         elif best["metrics"].get("deep_minutes", 0) > 0:
-            best_text = (f'深度工作最多的是 {best["date"].strftime("%m-%d")}，'
-                         f'{aggregate.fmt_duration(best["metrics"]["deep_minutes"])}。')
+            best_parts.append(
+                f'深度工作最多的是 <span class="nw">{_esc(best["date"].strftime("%m-%d"))}，'
+                f'{_esc(aggregate.fmt_duration(best["metrics"]["deep_minutes"]))}。</span>'
+            )
     worst = data["worst"]
     if worst and worst["metrics"]["consumption_minutes"] > 0:
-        best_text += (f' 消耗最多的是 {worst["date"].strftime("%m-%d")}，'
-                      f'{aggregate.fmt_duration(worst["metrics"]["consumption_minutes"])}。')
+        best_parts.append(
+            f'消耗最多的是 <span class="nw">{_esc(worst["date"].strftime("%m-%d"))}，'
+            f'{_esc(aggregate.fmt_duration(worst["metrics"]["consumption_minutes"]))}。</span>'
+        )
+    sub_html = " ".join(best_parts) if best_parts else _esc("这个周期还没有可对比的数据。")
 
     cur_key = week_key(today) if kind == "weekly" else month_key(today)
+    chart_html, peak_txt = _chart(data, kind)
     tpl = Template(TEMPLATE.read_text(encoding="utf-8"))
     out = tpl.safe_substitute(
         title=f"余光 · {period_cn}汇总",
@@ -339,10 +383,11 @@ def render_period(cfg: dict, store, kind: str = "weekly", today: date | None = N
         range=title_cn,
         nav_links=_period_nav_links(kind, cur_key, today),
         summary=_esc(summary_line(data, unit)),
-        sub=_esc(best_text or "这个周期还没有可对比的数据。"),
+        sub=sub_html,
         cards=_cards(data, kind),
         chart_cls="is-month" if kind == "monthly" else "is-week",
-        chart=_chart(data, kind),
+        chart_peak=_esc(peak_txt),
+        chart=chart_html,
         categories=_categories(data),
         table=_table(data, kind, as_of=today),
         suggestion=_esc(suggestion(data)),

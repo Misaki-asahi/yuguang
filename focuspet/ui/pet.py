@@ -24,7 +24,10 @@ from .. import config
 from ..anim.assets import AssetStore
 from ..anim.manifest import load_pack
 from ..anim.player import FramePlayer
+from ..log import get
 from .theme import APP_STYLE
+
+log = get("pet")
 
 W, H = 220, 210
 BODY = QColor("#F6C87A")
@@ -101,17 +104,18 @@ class Pet(QWidget):
         self.set_mode(cfg["ui"].get("pet_mode", "top"))
 
     def set_wander(self, enabled: bool) -> None:
-        """热切换自由踱步，无需重启。"""
+        """热切换自由踱步，无需重启；隐藏状态下不启动定时器。"""
         self._wander = bool(enabled)
         if self._wander:
-            if not self._walk.isActive():
+            if self._mode != "hidden" and not self._walk.isActive():
                 self._walk.start(WALK_INTERVAL_MS)
         else:
             if self._walk.isActive():
                 self._walk.stop()
             self._vx = self._vy = 0.0
             self.state = "idle"
-            self._play_idle()
+            if self._mode != "hidden":
+                self._play_idle()
 
     # ---------------------------------------------------------------- 显示层级
     MODES = ("top", "desktop", "hidden")
@@ -137,12 +141,26 @@ class Pet(QWidget):
             flags |= Qt.WindowStaysOnBottomHint
         self.setWindowFlags(flags)      # 这个调用会把窗口藏起来
         if mode == "hidden":
+            self._hide_timer.stop()
+            if getattr(self, "_tick", None) is not None:
+                self._tick.stop()
+            if getattr(self, "_walk", None) is not None:
+                self._walk.stop()
+            if self._player is not None:
+                self._player.stop()
+            self.text = ""
+            self.state = "idle"
+            self._pre_alert_pos = None
             self.hide()
             return
         self.move(pos)                  # 重建窗口后位置会丢，放回去
-        self.ensure_on_screen()         # 从隐藏恢复或拔掉副屏后保证仍在可见屏内
+        self.ensure_on_screen(pos=pos)  # 从隐藏恢复或拔掉副屏后保证仍在可见屏内，不覆盖当前坐标
         self.show()
         self._apply_mask()
+        if getattr(self, "_tick", None) is not None and not self._tick.isActive():
+            self._tick.start(90)
+        if self._wander and getattr(self, "_walk", None) is not None and not self._walk.isActive():
+            self._walk.start(WALK_INTERVAL_MS)
 
     # ---------------------------------------------------------------- 立绘
     def _load_art(self):
@@ -227,18 +245,21 @@ class Pet(QWidget):
         self.move(area.x() + area.width() - self.width() + 40,
                   area.y() + area.height() - self.height() + 10)
 
-    def ensure_on_screen(self) -> None:
-        """若配置坐标仍在可用屏幕范围内则保留，否则回落到右下角默认位置。"""
-        saved = self.cfg["ui"].get("pet_position")
-        if not saved or len(saved) < 2:
-            self.show_idle_pos()
-            return
-        x, y = int(saved[0]), int(saved[1])
+    def ensure_on_screen(self, pos: QPoint | None = None) -> None:
+        """若目标/配置坐标仍在可用屏幕范围内则保留，否则回落到右下角默认位置。"""
+        if pos is not None:
+            x, y = int(pos.x()), int(pos.y())
+        else:
+            saved = self.cfg["ui"].get("pet_position")
+            if not saved or len(saved) < 2:
+                self.show_idle_pos()
+                return
+            x, y = int(saved[0]), int(saved[1])
         screens = QGuiApplication.screens() or []
         for sc in screens:
             area = sc.availableGeometry()
-            # 允许贴边半隐藏（宽度的 60% 内）
-            if (area.left() - self.width() * 0.6 <= x <= area.right() - self.width() * 0.2
+            # 左右对称允许贴边半隐藏（宽度 55% 以内），防止右边缘半隐藏重启后被误判越界
+            if (area.left() - self.width() * 0.55 <= x <= area.right() - self.width() * 0.45
                     and area.top() - 20 <= y <= area.bottom() - 40):
                 self.move(x, y)
                 return
@@ -261,8 +282,16 @@ class Pet(QWidget):
                           area.center().y() - self.height() // 2)
         self._hide_timer.start(ms)
         if self._player is not None:
-            self.state = "alert"
-            self._play(self._pack.pick_event("alert") or "alert_tired")
+            if level <= 0:
+                self.state = "praise"
+                praise_key = self._pack.pick_event("praise") if self._pack is not None else None
+                if praise_key:
+                    self._play(praise_key, loop=False)
+                else:
+                    self._play_idle()
+            else:
+                self.state = "alert"
+                self._play(self._pack.pick_event("alert") or "alert_tired")
         self._apply_mask()
         self.update()
 
@@ -311,7 +340,8 @@ class Pet(QWidget):
         now = time.monotonic()
         if now < self._rest_until:
             self.state = "idle"
-            if self._player is not None and self._player.key != "idle_a":
+            idle_keys = set(self._pack.events.get("idle") or ("idle_a",)) if self._pack is not None else {"idle_a"}
+            if self._player is not None and self._player.key not in idle_keys:
                 self._play_idle()
             return
         if now >= self._turn_at or (self._vx == 0.0 and self._vy == 0.0):
@@ -406,8 +436,8 @@ class Pet(QWidget):
             self._pre_alert_pos = None
             try:
                 config.save(self.cfg)
-            except Exception:
-                pass
+            except Exception as exc:
+                log.debug("保存桌宠坐标失败：%s", exc)
             self._play_idle()
         self._press_pos = None
         self._moved = 0
@@ -650,7 +680,8 @@ class Pet(QWidget):
 
     def _draw_bubble(self, p: QPainter) -> None:
         w = self.width()
-        rect = QRect(6, 6, w - 12, 76)
+        shown = self.text if len(self.text) <= 48 else (self.text[:47] + "…")
+        rect = QRect(6, 4, w - 12, 80)
         path = QPainterPath()
         path.addRoundedRect(rect, 8, 8)
         p.setPen(QPen(QColor("#C2C9C1"), 1))
@@ -661,9 +692,9 @@ class Pet(QWidget):
         p.setPen(Qt.NoPen)
         p.setBrush(QColor(255, 255, 255, 250))
         tri = QPainterPath()
-        tri.moveTo(w / 2 - 7, 82)
-        tri.lineTo(w / 2 + 7, 82)
-        tri.lineTo(w / 2, 94)
+        tri.moveTo(w / 2 - 7, 84)
+        tri.lineTo(w / 2 + 7, 84)
+        tri.lineTo(w / 2, 95)
         tri.closeSubpath()
         p.drawPath(tri)
 
@@ -671,4 +702,4 @@ class Pet(QWidget):
         f = QFont("Microsoft YaHei", 9)
         p.setFont(f)
         p.drawText(rect.adjusted(10, 6, -10, -6),
-                   Qt.AlignHCenter | Qt.AlignVCenter | Qt.TextWordWrap, self.text)
+                   Qt.AlignHCenter | Qt.AlignVCenter | Qt.TextWordWrap, shown)

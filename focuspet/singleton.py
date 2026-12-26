@@ -61,7 +61,7 @@ def acquire() -> bool:
             except OSError:
                 pass
             time.sleep(0.05)
-    return True
+    return False
 
 
 def release() -> None:

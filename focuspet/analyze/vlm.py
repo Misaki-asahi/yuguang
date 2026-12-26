@@ -7,11 +7,14 @@
 from __future__ import annotations
 
 import base64
+import ipaddress
 import json
+import socket
 import time
 import urllib.error
 import urllib.request
 from datetime import datetime
+from pathlib import Path
 
 from .. import config
 from ..log import get
@@ -77,14 +80,96 @@ USER_TEMPLATE = """【用户今日目标】
 请分析以上内容，输出 JSON。"""
 
 
+ALLOWED_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
+ALLOWED_IMAGE_DIRS = ("shots/", "golden_shots/", "shots-demo/")
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """禁止任何 3xx 自动跳转，防止本地隐私档绕过或携带 Authorization 头外泄。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url, code, f"已拒绝重定向至 {newurl}", headers, fp
+        )
+
+
+def safe_data_image_path(rel: str) -> Path | None:
+    """严格校验截图相对路径：必须位于 config.DATA 下的 shots/ 或 golden_shots/ 且为常见图片。"""
+    s = str(rel or "").strip().replace("\\", "/")
+    if not s or s.startswith("/") or (len(s) >= 2 and s[1] == ":"):
+        return None
+    if ".." in Path(s).parts:
+        return None
+    try:
+        data_dir = Path(config.DATA).resolve()
+        target = (data_dir / s).resolve()
+        rel_posix = target.relative_to(data_dir).as_posix()
+    except (OSError, ValueError):
+        return None
+    if not any(rel_posix.startswith(prefix) for prefix in ALLOWED_IMAGE_DIRS):
+        return None
+    if target.suffix.lower() not in ALLOWED_IMAGE_EXTS:
+        return None
+    if not target.is_file():
+        return None
+    return target
+
+
+def _is_loopback_ip(ip_str: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    if ip.is_loopback:
+        return True
+    mapped = getattr(ip, "ipv4_mapped", None)
+    return bool(mapped is not None and mapped.is_loopback)
+
+
 def is_local_endpoint(url: str) -> bool:
-    """判断模型接口地址是否指向本机回环地址（用于全本地隐私档硬校验）。"""
+    """判断模型接口地址是否严格指向本机回环（兼容 FQDN 尾点与 IPv4-mapped IPv6，DNS 异常 fail-closed）。"""
     from urllib.parse import urlparse
     try:
-        host = (urlparse(str(url or "").strip()).hostname or "").strip().lower()
+        parsed = urlparse(str(url or "").strip())
+        if parsed.scheme not in ("http", "https"):
+            return False
+        host = (parsed.hostname or "").strip().lower().rstrip(".")
     except Exception:
         return False
-    return host in ("127.0.0.1", "localhost", "::1")
+    if not host:
+        return False
+    if _is_loopback_ip(host):
+        return True
+    if host != "localhost":
+        return False
+    try:
+        default_port = 443 if parsed.scheme == "https" else 80
+        port = parsed.port or default_port
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except (ValueError, OSError):
+        return False
+    ips = [info[4][0] for info in infos if info and info[4]]
+    return bool(ips) and all(_is_loopback_ip(ip) for ip in ips)
+
+
+def _resolves_to_any_loopback(url: str) -> bool:
+    """防云端 API Key 泄露给本机监听服务：凡显式或解析结果含任一回环地址一律返回 True。"""
+    if is_local_endpoint(url):
+        return True
+    from urllib.parse import urlparse
+    try:
+        parsed = urlparse(str(url or "").strip())
+        host = (parsed.hostname or "").strip().lower().rstrip(".")
+        if not host:
+            return False
+        if host == "localhost" or host.endswith(".localhost") or _is_loopback_ip(host):
+            return True
+        default_port = 443 if parsed.scheme == "https" else 80
+        port = parsed.port or default_port
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        return any(_is_loopback_ip(info[4][0]) for info in infos if info and info[4])
+    except Exception:
+        return False
 
 
 def _parse_bool(val) -> bool | None:
@@ -102,20 +187,22 @@ def _parse_bool(val) -> bool | None:
 
 
 def enabled(cfg: dict) -> bool:
-    priv = str(cfg.get("privacy", {}).get("mode", "masked") or "masked").strip()
-    if priv == "meta_only":
+    # 缺失或为空时 fail-closed 视为 meta_only，绝不放开外发
+    priv = str(cfg.get("privacy", {}).get("mode") or "meta_only").strip().lower()
+    if priv not in ("masked", "local", "meta_only") or priv == "meta_only":
         return False
-    a = cfg["analyze"]
-    if a.get("mode") == "rules_only":
+    a = cfg.get("analyze") or {}
+    a_mode = str(a.get("mode") or "rules_only").strip().lower()
+    if a_mode not in ("local", "cloud"):
         return False
     endpoint = str(a.get("endpoint") or "").strip()
     if not (endpoint and a.get("model")):
         return False
-    # 全本地隐私档硬约束：非回环地址一律视为未启用，绝不外发云端
-    if priv == "local" and not is_local_endpoint(endpoint):
+    # 全本地隐私档或 analyze.mode == "local" 均硬拦截任何非回环地址
+    if (priv == "local" or a_mode == "local") and not is_local_endpoint(endpoint):
         return False
     # 云端模式下没有 key 就等于没配：否则批次会白切到 15 分钟，每批再报一次「未设置 Key」
-    if a.get("mode") == "cloud" and priv != "local" and not config.env_key(cfg):
+    if a_mode == "cloud" and priv != "local" and not config.env_key(cfg):
         return False
     return True
 
@@ -172,7 +259,9 @@ def build_messages(cfg: dict, batch: dict) -> dict:
             anchor = ""
         if not rel:
             continue
-        path = config.DATA / rel
+        path = safe_data_image_path(rel)
+        if path is None:
+            continue
         try:
             raw = path.read_bytes()
         except OSError:
@@ -181,8 +270,10 @@ def build_messages(cfg: dict, batch: dict) -> dict:
         if anchor:
             content.append({"type": "text", "text": anchor})
         b64 = base64.b64encode(raw).decode("ascii")
+        ext = path.suffix.lower()
+        mime = "image/png" if ext == ".png" else ("image/webp" if ext == ".webp" else "image/jpeg")
         content.append({"type": "image_url",
-                        "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
+                        "image_url": {"url": f"data:{mime};base64,{b64}"}})
 
     return {
         "model": cfg["analyze"]["model"],
@@ -197,19 +288,25 @@ def build_messages(cfg: dict, batch: dict) -> dict:
 
 
 def _post(cfg: dict, payload: dict) -> tuple[str | None, str | None]:
-    priv = str(cfg.get("privacy", {}).get("mode", "masked") or "masked").strip()
+    priv = str(cfg.get("privacy", {}).get("mode") or "meta_only").strip().lower()
+    if priv not in ("masked", "local", "meta_only"):
+        return None, f"隐私档配置非法（{priv}），已拒绝调用外部模型"
     if priv == "meta_only":
         return None, "当前为只记元数据隐私档，已禁止调用外部模型"
 
-    a = cfg["analyze"]
+    a = cfg.get("analyze") or {}
+    a_mode = str(a.get("mode") or "rules_only").strip().lower()
+    if a_mode not in ("local", "cloud"):
+        return None, f"分析模式配置非法或已关闭（{a_mode}），已拒绝调用外部模型"
     url = str(a.get("endpoint") or "").strip().rstrip("/")
     if not url:
         return None, "未配置模型接口地址"
-    if priv == "local" and not is_local_endpoint(url):
-        return None, f"当前为全本地隐私档，已拦截非本机接口地址：{url}"
+    is_loopback = is_local_endpoint(url)
+    if (priv == "local" or a_mode == "local") and not is_loopback:
+        return None, f"当前为本地模式，已拦截非本机接口地址：{url}"
 
     key = config.env_key(cfg)
-    if not key and a.get("mode") == "cloud" and priv != "local":
+    if not key and a_mode == "cloud" and priv != "local":
         return None, "未设置 API Key（环境变量 %s）" % a.get("api_key_env")
 
     if not url.endswith("/chat/completions"):
@@ -217,11 +314,17 @@ def _post(cfg: dict, payload: dict) -> tuple[str | None, str | None]:
     body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(url, data=body, method="POST")
     req.add_header("Content-Type", "application/json")
-    if key:
+    # 全本地隐私档或任何指向回环的别名地址绝不附带云端 API Key，防止误泄露给本机其他监听服务
+    if key and priv != "local" and not is_loopback and not _resolves_to_any_loopback(url):
         req.add_header("Authorization", f"Bearer {key}")
 
     try:
-        with urllib.request.urlopen(req, timeout=float(a.get("timeout_sec", 30))) as resp:
+        handlers: list = [_NoRedirectHandler()]
+        # 本地回环或全本地隐私档：强制禁用系统/环境代理，绝不让截图经代理外发
+        if priv == "local" or is_loopback:
+            handlers.insert(0, urllib.request.ProxyHandler({}))
+        opener = urllib.request.build_opener(*handlers)
+        with opener.open(req, timeout=float(a.get("timeout_sec", 30))) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         return data["choices"][0]["message"]["content"], None
     except urllib.error.HTTPError as exc:
@@ -269,10 +372,10 @@ def validate(data: dict | None, win_start: int, win_end: int,
         try:
             h1, m1 = (int(x) for x in str(s["start"]).split(":")[:2])
             h2, m2 = (int(x) for x in str(s["end"]).split(":")[:2])
+            st = int(datetime(day.year, day.month, day.day, h1, m1).timestamp())
+            et = int(datetime(day.year, day.month, day.day, h2, m2).timestamp())
         except Exception:
             continue
-        st = int(datetime(day.year, day.month, day.day, h1, m1).timestamp())
-        et = int(datetime(day.year, day.month, day.day, h2, m2).timestamp())
         # 模型只精确到分钟，窗口边界常差几十秒；放 1 分钟容差，再裁回窗口内
         if not (win_start - 60 <= st < et <= win_end + 60):
             continue
@@ -281,7 +384,12 @@ def validate(data: dict | None, win_start: int, win_end: int,
             continue
         if not (s.get("evidence") or "").strip():
             continue
-        conf = float(s.get("confidence") or 0)
+        try:
+            conf = float(s.get("confidence") or 0)
+        except (TypeError, ValueError):
+            continue
+        if conf != conf:  # NaN 防护
+            continue
         conf = max(0.0, min(1.0, conf))
         if conf < float(min_conf):
             cat = "unknown"             # 低置信度归入 unknown，不参与统计
@@ -308,8 +416,12 @@ def analyze(cfg: dict, batch: dict) -> tuple[list[dict] | None, str | None]:
             log.warning("模型调用失败（第 %d 次）：%s", attempt + 1, err)
             time.sleep(min(2 ** attempt, 8))
             continue
-        segs = validate(parse_json(text), batch["start_ts"], batch["end_ts"],
-                        float(cfg["analyze"].get("min_confidence", 0.6)))
+        try:
+            segs = validate(parse_json(text), batch["start_ts"], batch["end_ts"],
+                            float(cfg["analyze"].get("min_confidence", 0.6)))
+        except Exception as exc:
+            segs = []
+            log.warning("模型输出校验异常（第 %d 次）：%s", attempt + 1, exc)
         if segs:
             return segs, None
         err = "模型输出无法通过校验"

@@ -42,6 +42,7 @@ class TestUISmoke(unittest.TestCase):
                 patch.object(config, "USER_RULES_PATH", t / "user_rules.yaml"),
             ):
                 store = Store(t / "ui.db")
+                widgets = []
                 try:
                     store.replace_blocks(today, [
                         {
@@ -65,6 +66,7 @@ class TestUISmoke(unittest.TestCase):
                     )
 
                     panel = ControlPanel(fake_app)
+                    widgets.append(panel)
                     panel._timer.stop()
                     self.assertGreaterEqual(len(panel._preset_buttons), 3)
                     self.assertNotIn("金标", panel.lbl_stats.text())
@@ -88,6 +90,7 @@ class TestUISmoke(unittest.TestCase):
 
                     # FixDialog 双页签切换、保存个人规则并在「我的习惯规则」页签管理
                     dlg = FixDialog(fake_app)
+                    widgets.append(dlg)
                     self.assertEqual(dlg.tabs.count(), 2)
                     self.assertEqual(dlg.table.rowCount(), 1)
                     dlg.chk_show_all.setChecked(True)
@@ -122,39 +125,111 @@ class TestUISmoke(unittest.TestCase):
                     reloaded = []
                     fake_app.apply_runtime_settings = lambda: reloaded.append(True)
                     sdlg = SettingsDialog(cfg, app=fake_app)
+                    widgets.append(sdlg)
+                    sdlg.show()
+                    qt_app.processEvents()
                     self.assertGreaterEqual(sdlg.privacy.count(), 3)
                     sdlg.shot_days.setValue(3)
                     with (
                         patch("PySide6.QtWidgets.QMessageBox.question", return_value=0x00004000),  # QMessageBox.Yes
-                        patch("PySide6.QtWidgets.QMessageBox.information"),
+                        patch("PySide6.QtWidgets.QMessageBox.information") as m_clean_info,
                         patch("focuspet.maintenance.clean_all", return_value={
                             "shot_days_removed": 0, "log_files_removed": 0,
                             "samples_removed": 0, "freed_bytes": 0, "kept_days": 3,
                         }),
                     ):
                         sdlg._cleanup_now()
+                        deadline = time.time() + 3.0
+                        while sdlg._clean_busy and time.time() < deadline:
+                            qt_app.processEvents()
+                            time.sleep(0.02)
+                        qt_app.processEvents()
+                        self.assertTrue(m_clean_info.called)
                     self.assertEqual(cfg["retention"]["shots_days"], 7)  # 尚未点保存，内存 cfg 保持原值
 
                     sdlg.shot_fullscreen.setChecked(True)
                     sdlg.rest_minutes.setValue(15)
                     sdlg.pet_wander.setChecked(True)
+                    # 切换至 meta_only 时联动禁用截图与预算控件，切回后恢复
+                    idx_meta = sdlg.privacy.findData("meta_only")
+                    sdlg.privacy.setCurrentIndex(idx_meta)
+                    qt_app.processEvents()
+                    self.assertFalse(sdlg.interval.isEnabled())
+                    self.assertFalse(sdlg.budget.isEnabled())
+                    idx_masked = sdlg.privacy.findData("masked")
+                    sdlg.privacy.setCurrentIndex(idx_masked)
+                    qt_app.processEvents()
+                    self.assertTrue(sdlg.interval.isEnabled())
+                    self.assertTrue(sdlg.budget.isEnabled())
+
+                    # Pet 隐藏模式必须停止 _tick 与 _walk 定时器，且隐藏态开自由踱步绝不启动 _walk
+                    from focuspet.ui.pet import Pet
+                    pet_cfg = copy.deepcopy(cfg)
+                    pet_cfg["ui"]["pet_mode"] = "top"
+                    pet_cfg["ui"]["pet_wander"] = True
+                    pet = Pet(pet_cfg, app=fake_app)
+                    widgets.append(pet)
+                    pet.set_mode("hidden")
+                    self.assertFalse(pet._tick.isActive())
+                    self.assertFalse(pet._walk.isActive())
+                    pet.set_wander(True)
+                    self.assertFalse(pet._walk.isActive())
+                    pet.close()
+
+                    self.assertTrue(sdlg._has_unsaved_edits())
+                    from PySide6.QtWidgets import QMessageBox
+                    with patch("PySide6.QtWidgets.QMessageBox.question", return_value=QMessageBox.No) as m_sd_no:
+                        sdlg.reject()
+                        self.assertTrue(m_sd_no.called)
                     sdlg.apply()
+                    self.assertFalse(sdlg._has_unsaved_edits())
                     self.assertTrue(cfg["capture"]["shot_fullscreen"])
                     self.assertEqual(cfg["judge"]["rest_minutes"], 15)
                     self.assertTrue(cfg["ui"]["pet_wander"])
                     self.assertEqual(reloaded, [True])
                     sdlg.close()
 
-                    # FixDialog 单独勾选「免提醒」会自动联动勾选「记住规则」
+                    # FixDialog 单独勾选「免提醒」会自动联动勾选「记住规则」，且有未保存改动时关闭弹窗会拦截确认
+                    # 第 2 行无进程采样时，记住规则与免提醒复选框应禁用
                     dlg_ex = FixDialog(fake_app)
+                    widgets.append(dlg_ex)
                     dlg_ex.chk_show_all.setChecked(True)
                     qt_app.processEvents()
+                    self.assertFalse(dlg_ex.table.cellWidget(1, 6)._chk.isEnabled())
+                    self.assertFalse(dlg_ex.table.cellWidget(1, 7)._chk.isEnabled())
                     dlg_ex.table.cellWidget(0, 7)._chk.setChecked(True)
                     qt_app.processEvents()
                     self.assertTrue(dlg_ex.table.cellWidget(0, 6)._chk.isChecked())
-                    dlg_ex.close()
+                    self.assertTrue(dlg_ex._has_unsaved_block_edits())
+                    with patch("PySide6.QtWidgets.QMessageBox.question", return_value=QMessageBox.No) as m_no:
+                        dlg_ex.reject()
+                        self.assertTrue(m_no.called)
+                    with patch("PySide6.QtWidgets.QMessageBox.question", return_value=QMessageBox.Yes):
+                        dlg_ex.close()
 
-                    # ControlPanel 直接改目标类型即时落库 + 实时状态行
+                    # FixDialog 后台重建改变 block id 后，仍能通过稳定范围准确保存
+                    dlg_rb = FixDialog(fake_app)
+                    widgets.append(dlg_rb)
+                    dlg_rb.chk_show_all.setChecked(True)
+                    qt_app.processEvents()
+                    # 模拟后台 rebuild 导致自增 id 漂移（先在表尾插一条再删掉当天旧块重插）
+                    old_blks = [dict(b) for b in store.blocks(today)]
+                    store.replace_blocks("2026-11-01", [{
+                        "start_ts": now - 900000, "end_ts": now - 899000,
+                        "category": "deep_work", "activity": "占位", "on_task": 1, "confidence": 0.9,
+                    }])
+                    store._exec("DELETE FROM block WHERE date=?", (today,))
+                    store.replace_blocks(today, old_blks)
+                    self.assertNotEqual(int(store.blocks(today)[0]["id"]), int(dlg_rb._blocks[0]["id"]))
+                    dlg_rb.table.cellWidget(0, 4).setCurrentIndex(1)  # shallow_work
+                    with patch("PySide6.QtWidgets.QMessageBox.information"):
+                        dlg_rb._save_blocks()
+                    self.assertEqual(store.blocks(today)[0]["category"], "shallow_work")
+                    dlg_rb.close()
+
+                    # ControlPanel 目标标签使用纯文本格式（防富文本解析）+ 直接改目标类型即时落库
+                    from PySide6.QtCore import Qt
+                    self.assertEqual(panel.lbl_goal.textFormat(), Qt.PlainText)
                     idx_study = panel.goal_kind.findData("study")
                     panel.goal_kind.setCurrentIndex(idx_study)
                     qt_app.processEvents()
@@ -168,15 +243,37 @@ class TestUISmoke(unittest.TestCase):
                         "on_task": None, "confidence": 0.3,
                     }])
                     dlg2 = FixDialog(fake_app)
+                    widgets.append(dlg2)
                     self.assertGreaterEqual(dlg2.day_combo.count(), 2)
+                    # 有未保存改动时切日期/切显示全部应弹确认框，选 No 还原状态不丢编辑
+                    dlg2.table.cellWidget(0, 4).setCurrentIndex(1)
+                    qt_app.processEvents()
+                    self.assertTrue(dlg2._has_unsaved_block_edits())
+                    with patch("PySide6.QtWidgets.QMessageBox.question", return_value=QMessageBox.No) as m_sw:
+                        dlg2.day_combo.setCurrentIndex(1)
+                        qt_app.processEvents()
+                        self.assertTrue(m_sw.called)
+                        self.assertEqual(dlg2.day_combo.currentIndex(), 0)
+                        dlg2.chk_show_all.setChecked(True)
+                        qt_app.processEvents()
+                        self.assertFalse(dlg2.chk_show_all.isChecked())
                     self.assertTrue(dlg2.btn_clear_exempt.isEnabled())
                     dlg2.btn_clear_exempt.click()
                     qt_app.processEvents()
                     self.assertEqual(len(fake_app.judge.exempt_today_entries()), 0)
-                    dlg2.close()
-
+                    with patch("PySide6.QtWidgets.QMessageBox.question", return_value=QMessageBox.Yes):
+                        dlg2.close()
                     panel.close()
                 finally:
+                    for w in widgets:
+                        try:
+                            if hasattr(w, "_force_closing"):
+                                w._force_closing = True
+                            w.close()
+                            w.deleteLater()
+                        except Exception:
+                            pass
+                    qt_app.processEvents()
                     store.close()
 
 

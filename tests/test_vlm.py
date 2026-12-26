@@ -173,7 +173,7 @@ class TestVLM(unittest.TestCase):
         self.assertFalse(vlm.enabled(cfg))
         txt, err = vlm._post(cfg, {"messages": []})
         self.assertIsNone(txt)
-        self.assertIn("全本地", err or "")
+        self.assertIn("本地模式", err or "")
 
         # 本机回环地址允许启用
         cfg["analyze"]["endpoint"] = "http://127.0.0.1:11434/v1"
@@ -206,6 +206,287 @@ class TestVLM(unittest.TestCase):
             )
         self.assertEqual(len(out), 1)
         self.assertIs(out[0]["on_task"], False)
+
+    def test_security_path_traversal_redirect_time_and_pid_reuse_and_broken_config(self):
+        from focuspet.analyze import golden
+        from focuspet.analyze.rules import RuleSet
+        from focuspet.capture import win as winmod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            shots = t / "shots"
+            shots.mkdir(parents=True, exist_ok=True)
+            valid_img = shots / "ok.jpg"
+            valid_img.write_bytes(b"\xff\xd8\xff")
+            secret = t / "secret.txt"
+            secret.write_text("TOP_SECRET", encoding="utf-8")
+
+            with patch.object(config, "DATA", t):
+                self.assertIsNotNone(vlm.safe_data_image_path("shots/ok.jpg"))
+                # 路径穿越、绝对路径、非白名单目录与非法后缀一律拒绝
+                self.assertIsNone(vlm.safe_data_image_path("../secret.txt"))
+                self.assertIsNone(vlm.safe_data_image_path(str(valid_img)))
+                self.assertIsNone(vlm.safe_data_image_path("secret.txt"))
+                # golden 评测拦截越界 shot_ref 与受保护段
+                rs = RuleSet(t / "none.yaml", user_path=t / "usr.yaml")
+                rs.upsert_user_rule("MyPriv.exe", "deep_work", keyword="")
+                cfg = copy.deepcopy(config.DEFAULTS)
+                cfg["analyze"]["mode"] = "local"
+                cfg["analyze"]["endpoint"] = "http://127.0.0.1:11434/v1"
+                cfg["analyze"]["model"] = "qwen2-vl"
+
+                evil_item = {
+                    "is_volatile": True, "shot_ref": str(secret),
+                    "dominant_proc": "", "dominant_title": "", "top_windows": [],
+                }
+                r_evil = golden.predict_item_vlm(
+                    evil_item, rs, cfg,
+                    analyze_fn=lambda *_: (_ for _ in ()).throw(AssertionError("不应调用 VLM")),
+                )
+                self.assertEqual(r_evil["vlm_status"], "no_shot")
+
+                prot_item = {
+                    "is_volatile": True, "shot_ref": "shots/ok.jpg",
+                    "dominant_proc": "MyPriv.exe", "dominant_title": "隐私内容",
+                }
+                r_prot = golden.predict_item_vlm(
+                    prot_item, rs, cfg,
+                    analyze_fn=lambda *_: (_ for _ in ()).throw(AssertionError("受保护段不应调用 VLM")),
+                )
+                self.assertEqual(r_prot["vlm_status"], "skipped_protected")
+
+            # validate 遇非法时间 25:00 或非数字 confidence 只丢弃该段不炸整批
+            ws, we = _ts(10, 0), _ts(10, 15)
+            segs = vlm.validate([
+                {"start": "25:00", "end": "25:10", "category": "deep_work", "confidence": 0.9, "evidence": "bad"},
+                {"start": "10:00", "end": "10:05", "category": "deep_work", "confidence": "85%", "evidence": "bad_conf"},
+                {"start": "10:00", "end": "10:15", "category": "deep_work", "confidence": 0.9, "evidence": "good"},
+            ], ws, we)
+            self.assertEqual(len(segs), 1)
+            self.assertEqual(segs[0]["evidence"], "good")
+
+            # _archive_shot 拒绝非图片文件；人工 upsert_label 写入的条目自动标记 is_protected，不被 --with-vlm 外发
+            with patch.object(config, "DATA", t):
+                bad_arch = {"date": "2026-11-20", "start_ts": ws, "end_ts": we, "shot_ref": "secret.txt"}
+                self.assertFalse(golden._archive_shot(bad_arch))
+                self.assertIsNone(bad_arch["shot_ref"])
+
+                gpath = t / "g_prot.json"
+                golden.upsert_label(
+                    None, rs, "2026-11-20", ws, we, "deep_work", True, "人工标注",
+                    golden_path=gpath,
+                    is_protected=True,
+                    meta={"dominant_proc": "Gemini.exe", "dominant_title": "私人草稿",
+                          "shot_ref": "shots/ok.jpg", "is_volatile": True},
+                )
+                ev = golden.evaluate(
+                    gpath, rs, cfg=cfg, with_vlm=True,
+                    analyze_fn=lambda *_: (_ for _ in ()).throw(AssertionError("人工标注条目不应外发 VLM")),
+                )
+                self.assertEqual(ev["vlm_stats"]["called"], 0)
+                self.assertEqual(ev["vlm_stats"]["skipped_protected"], 1)
+
+            # _NoRedirectHandler 必须拒绝 3xx 重定向
+            handler = vlm._NoRedirectHandler()
+            req = vlm.urllib.request.Request("http://127.0.0.1:11434/v1/chat/completions")
+            with self.assertRaises(vlm.urllib.error.HTTPError):
+                handler.redirect_request(req, None, 302, "Found", {}, "https://evil.example/steal")
+
+            # PID 复用缓存防漏判：同一 pid 的 create_time 变化时必须返回新进程名
+            winmod._clear_proc_cache()
+
+            class _FakeProc:
+                def __init__(self, ct, name):
+                    self._ct = ct
+                    self._name = name
+
+                def create_time(self):
+                    return self._ct
+
+                def name(self):
+                    return self._name
+
+                def parent(self):
+                    return None
+
+            with patch("psutil.Process", return_value=_FakeProc(100.0, "notepad.exe")):
+                self.assertEqual(winmod._proc_name(4242), "notepad.exe")
+            with patch("psutil.Process", return_value=_FakeProc(200.0, "KeePassXC.exe")):
+                self.assertEqual(winmod._proc_name(4242), "KeePassXC.exe")
+
+            # config.yaml 损坏时 fail-closed 到 meta_only
+            broken_cfg = t / "broken.yaml"
+            broken_cfg.write_text(":::bad: [yaml", encoding="utf-8")
+            with patch.object(config, "ensure_dirs"):
+                loaded = config.load(broken_cfg)
+            self.assertEqual(loaded["privacy"]["mode"], "meta_only")
+
+    def test_is_local_endpoint_fail_closed_and_elevated_proc_fallback(self):
+        import socket
+        from focuspet.capture import win as winmod
+
+        # DNS 解析异常时 fail-closed 返回 False；非法端口不抛异常
+        with patch.object(socket, "getaddrinfo", side_effect=OSError("dns failed")):
+            self.assertFalse(vlm.is_local_endpoint("http://localhost:11434/v1"))
+        self.assertFalse(vlm.is_local_endpoint("http://localhost:99999/v1"))
+        self.assertTrue(vlm.is_local_endpoint("http://127.0.0.1:11434/v1"))
+
+        # 提权敏感进程读取 create_time 报 AccessDenied 时，仍应回退取到进程名且不写缓存
+        winmod._clear_proc_cache()
+
+        class _ElevatedProc:
+            def create_time(self):
+                raise PermissionError("AccessDenied")
+
+            def name(self):
+                return "KeePassXC.exe"
+
+            def parent(self):
+                return None
+
+        with patch("psutil.Process", return_value=_ElevatedProc()):
+            self.assertEqual(winmod._proc_name(9991), "KeePassXC.exe")
+        self.assertNotIn(9991, winmod._PROC_INFO_CACHE)
+
+    def test_privacy_mode_whitelist_local_no_key_and_memory_toctou_shot(self):
+        import os
+        from PIL import Image
+        from focuspet.capture.shot import Capturer
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            # 1) 非法隐私档拼写 fail-closed 为 meta_only；大写 Local 规范化为 local
+            typo_cfg = t / "typo.yaml"
+            typo_cfg.write_text("privacy:\n  mode: lcoal\n", encoding="utf-8")
+            with patch.object(config, "ensure_dirs"):
+                loaded_typo = config.load(typo_cfg)
+            self.assertEqual(loaded_typo["privacy"]["mode"], "meta_only")
+
+            bad_cfg = copy.deepcopy(config.DEFAULTS)
+            bad_cfg["privacy"]["mode"] = "lcoal"
+            bad_cfg["analyze"]["endpoint"] = "https://api.example.com/v1"
+            bad_cfg["analyze"]["model"] = "vl"
+            self.assertFalse(vlm.enabled(bad_cfg))
+
+            # 2) 全本地/回环地址绝不附带云端 API Key Authorization 头
+            local_cfg = copy.deepcopy(config.DEFAULTS)
+            local_cfg["privacy"]["mode"] = "local"
+            local_cfg["analyze"]["mode"] = "local"
+            local_cfg["analyze"]["endpoint"] = "http://127.0.0.1:11434/v1"
+            local_cfg["analyze"]["model"] = "qwen2-vl"
+            captured_headers = {}
+
+            class _FakeResp:
+                def __enter__(self): return self
+                def __exit__(self, *a): return False
+                def read(self):
+                    return b'{"choices":[{"message":{"content":"[]"}}]}'
+
+            class _FakeOpener:
+                def open(self, req, timeout=30):
+                    captured_headers.update({k.lower(): v for k, v in req.header_items()})
+                    return _FakeResp()
+
+            with (
+                patch.dict(os.environ, {"FOCUSPET_KEY": "sk-secret-should-not-leak"}),
+                patch("urllib.request.build_opener", return_value=_FakeOpener()),
+            ):
+                out, err = vlm._post(local_cfg, {"messages": []})
+            self.assertIsNone(err)
+            self.assertNotIn("authorization", captured_headers)
+
+            # 3) Capturer.shot before_save=False 时绝不写盘、绝不污染 _last_hash
+            cap = Capturer(copy.deepcopy(config.DEFAULTS))
+            img = Image.new("RGB", (400, 300), (120, 150, 180))
+            with (
+                patch.object(config, "DATA", t),
+                patch.object(config, "SHOTS", t / "shots"),
+                patch.object(cap, "grab", return_value=img),
+            ):
+                res = cap.shot(now=1700000000.0, before_save=lambda: False)
+            self.assertIsNone(res)
+            self.assertIsNone(cap._last_hash)
+            self.assertEqual(list(t.rglob("*.jpg")), [])
+
+            # 4) require_crop=True 且无窗口矩形或矩形过小(<160x120)时，绝不退回整屏抓取
+            with (
+                patch.object(config, "DATA", t),
+                patch.object(config, "SHOTS", t / "shots"),
+                patch.object(cap, "grab", return_value=img),
+            ):
+                self.assertIsNone(cap.shot(now=1700000010.0, rect=None, require_crop=True))
+                self.assertIsNone(cap.shot(now=1700000020.0, rect=(10, 10, 80, 60), require_crop=True))
+            self.assertEqual(list(t.rglob("*.jpg")), [])
+
+            # 5) 缺省 privacy.mode fail-closed；analyze.mode="local" 同样拦公网；https 回环与 shots-demo 白名单
+            missing_priv = {"analyze": {"mode": "cloud", "endpoint": "https://api.example.com/v1", "model": "vl"}}
+            self.assertFalse(vlm.enabled(missing_priv))
+            txt_mp, err_mp = vlm._post(missing_priv, {"messages": []})
+            self.assertIsNone(txt_mp)
+            self.assertIn("只记元数据", err_mp or "")
+
+            local_an = copy.deepcopy(config.DEFAULTS)
+            local_an["privacy"]["mode"] = "masked"
+            local_an["analyze"]["mode"] = "local"
+            local_an["analyze"]["endpoint"] = "https://api.example.com/v1"
+            local_an["analyze"]["model"] = "vl"
+            self.assertFalse(vlm.enabled(local_an))
+            _, err_la = vlm._post(local_an, {"messages": []})
+            self.assertIn("本地模式", err_la or "")
+
+            self.assertTrue(vlm.is_local_endpoint("https://127.0.0.1/v1"))
+            demo_dir = t / "shots-demo"
+            demo_dir.mkdir(parents=True, exist_ok=True)
+            (demo_dir / "d1.jpg").write_bytes(b"\xff\xd8\xff")
+            with patch.object(config, "DATA", t):
+                self.assertIsNotNone(vlm.safe_data_image_path("shots-demo/d1.jpg"))
+
+            # 6) R7：已有 config.yaml 缺少 privacy/privacy.mode 必须 fail-closed 为 meta_only；
+            #    analyze.mode 大小写归一化与非法值拦截；非 dict 段落安全回退；localhost. 尾点不发 Key
+            no_priv = t / "no_priv.yaml"
+            no_priv.write_text(
+                "analyze:\n  mode: cloud\n  endpoint: https://api.example.com/v1\n  model: vl\n",
+                encoding="utf-8",
+            )
+            with patch.object(config, "ensure_dirs"):
+                loaded_np = config.load(no_priv)
+            self.assertEqual(loaded_np["privacy"]["mode"], "meta_only")
+            with patch.dict(os.environ, {"FOCUSPET_KEY": "sk-test-key"}):
+                self.assertFalse(vlm.enabled(loaded_np))
+
+            bad_sec = t / "bad_sec.yaml"
+            bad_sec.write_text("privacy:\n  mode: local\nanalyze: cloud\n", encoding="utf-8")
+            with patch.object(config, "ensure_dirs"):
+                loaded_bs = config.load(bad_sec)
+            self.assertIsInstance(loaded_bs["analyze"], dict)
+            self.assertFalse(vlm.enabled(loaded_bs))
+
+            bad_amode = t / "bad_amode.yaml"
+            bad_amode.write_text("privacy:\n  mode: masked\nanalyze:\n  mode: bogus_mode\n", encoding="utf-8")
+            with patch.object(config, "ensure_dirs"):
+                loaded_ba = config.load(bad_amode)
+            self.assertEqual(loaded_ba["analyze"]["mode"], "rules_only")
+
+            self.assertTrue(vlm.is_local_endpoint("http://localhost.:11434/v1"))
+            fqdn_cfg = copy.deepcopy(config.DEFAULTS)
+            fqdn_cfg["privacy"]["mode"] = "masked"
+            fqdn_cfg["analyze"]["mode"] = "cloud"
+            fqdn_cfg["analyze"]["endpoint"] = "http://localhost.:11434/v1"
+            fqdn_cfg["analyze"]["model"] = "qwen2-vl"
+            fqdn_headers = {}
+
+            class _FakeOpenerFqdn:
+                def open(self, req, timeout=30):
+                    fqdn_headers.update({k.lower(): v for k, v in req.header_items()})
+                    return _FakeResp()
+
+            with (
+                patch.dict(os.environ, {"FOCUSPET_KEY": "sk-should-never-leak-localhost-dot"}),
+                patch("urllib.request.build_opener", return_value=_FakeOpenerFqdn()),
+            ):
+                _, err_fqdn = vlm._post(fqdn_cfg, {"messages": []})
+            self.assertIsNone(err_fqdn)
+            self.assertNotIn("authorization", fqdn_headers)
 
 
 if __name__ == "__main__":

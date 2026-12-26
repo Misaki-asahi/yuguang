@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; form-action 'none'; style-src 'unsafe-inline'; img-src 'self' data: file:;">
 <title>$title</title>
 <style>
   :root{
@@ -54,6 +55,7 @@
     color:var(--ink); max-width:68ch;
   }
   .verdict .sub{margin:0; font-size:var(--fs-2); color:var(--sub)}
+  .nw{white-space:nowrap}
 
   /* ---------- 素纸账目带 ---------- */
   .metrics{
@@ -80,22 +82,42 @@
     padding:20px 22px;
   }
 
-  /* ---------- 柱状图（柱脚直贴基线，日期标签位于基线下方） ---------- */
+  /* ---------- 柱状图（顶部净空峰值标尺 + 50% 极淡参考线，整柱顶圆角扣合） ---------- */
+  .chart-wrap{
+    position:relative; padding:34px 12px 10px; background:#FAFBF9; border-radius:6px;
+  }
+  .chart-peak-lbl{
+    position:absolute; right:12px; top:8px; z-index:2;
+    font-size:var(--fs-1); color:var(--muted); font-variant-numeric:tabular-nums;
+  }
+  .chart-guides{
+    position:absolute; left:12px; right:12px; top:34px; height:176px;
+    pointer-events:none;
+  }
+  .chart-guide{
+    position:absolute; left:0; right:0; border-top:1px dashed #E2E6E0;
+  }
+  .chart-guide.top{top:0}
+  .chart-guide.mid{top:50%}
   .chart{
+    position:relative; z-index:1;
     display:flex; align-items:flex-end; gap:6px;
-    padding:12px 4px 0; background:#FAFBF9; border-radius:6px;
   }
   .col{flex:1; min-width:0; display:flex; flex-direction:column; align-items:center}
   .bar{
     height:176px; width:100%; max-width:40px;
-    display:flex; flex-direction:column-reverse; gap:2px;
+    display:flex; flex-direction:column; justify-content:flex-end; align-items:stretch;
     border-bottom:1px solid var(--line); padding-bottom:0;
   }
-  .seg{width:100%; border-radius:3px 3px 0 0; transition:opacity .12s}
+  .bar-stack{
+    width:100%; display:flex; flex-direction:column-reverse;
+    border-radius:3px 3px 0 0; overflow:hidden;
+  }
+  .seg{width:100%; transition:opacity .12s}
   .col:hover .seg{opacity:.85}
   .seg.focus{background:var(--bar-focus)}
   .seg.cons{background:var(--bar-cons)}
-  .col.empty .seg{background:#E6E9E4}
+  .seg.empty-stub{height:3px; background:#E2E6E0}
   .lbl{
     font-size:var(--fs-1); color:var(--muted); padding:7px 0 4px;
     font-variant-numeric:tabular-nums; line-height:1.2; white-space:nowrap;
@@ -105,7 +127,7 @@
     font-size:var(--fs-1); color:var(--sub);
   }
   .chart-legend .note{color:var(--muted)}
-  .sw{width:10px; height:10px; border-radius:2px; display:inline-block; margin-right:6px; vertical-align:-1px}
+  .sw{width:10px; height:10px; border-radius:2px; display:inline-block; margin-right:6px; vertical-align:-1px; box-shadow:inset 0 0 0 1px rgba(23,27,33,.14)}
 
   /* ---------- 分类占比条 ---------- */
   .cat{
@@ -119,15 +141,18 @@
   .cat .track i{display:block; height:100%; border-radius:4px}
   .cat .val{text-align:right; color:var(--sub); font-size:var(--fs-1); font-variant-numeric:tabular-nums; white-space:nowrap}
 
-  /* ---------- 逐日明细表（数值列右对齐） ---------- */
+  /* ---------- 逐日明细表（均衡列宽、数值列右对齐） ---------- */
   .table-wrap{overflow-x:auto}
-  table{width:100%; border-collapse:collapse; font-size:var(--fs-2)}
+  table{width:100%; border-collapse:collapse; font-size:var(--fs-2); table-layout:fixed}
   th{
     text-align:left; color:var(--muted); font-weight:600; font-size:var(--fs-1);
     background:var(--surface-alt); border-bottom:1px solid var(--line); padding:9px 12px;
     white-space:nowrap;
   }
-  th:not(:first-child),td:not(:first-child){text-align:right}
+  th:first-child{border-top-left-radius:5px}
+  th:last-child{border-top-right-radius:5px}
+  th:first-child,td:first-child{width:28%}
+  th:not(:first-child),td:not(:first-child){text-align:right; width:18%}
   td{
     padding:10px 12px; border-bottom:1px solid var(--line); color:var(--sub);
     font-variant-numeric:tabular-nums; white-space:nowrap;
@@ -153,18 +178,31 @@
     display:flex; justify-content:space-between; gap:12px; flex-wrap:wrap;
   }
 
+  @media (prefers-reduced-motion: reduce){
+    *,*::before,*::after{transition:none !important; animation:none !important}
+  }
+
+  @media (max-width:900px){
+    .head{flex-wrap:wrap}
+    .metrics{grid-template-columns:repeat(2, minmax(0, 1fr))}
+    .metric{border-left:none; border-top:1px solid var(--line)}
+    .metric:first-child{border-top:none}
+    .metric:first-child:nth-last-child(odd){grid-column:1 / -1}
+    .metric:first-child:nth-last-child(odd) ~ .metric:nth-child(odd){border-left:1px solid var(--line)}
+    .metric:first-child:nth-last-child(even) ~ .metric:nth-child(even){border-left:1px solid var(--line)}
+    .metric:first-child:nth-last-child(even) + .metric{border-top:none}
+    .chart.is-month{gap:2px}
+    .chart.is-month .col:not([data-show-lbl="1"]) .lbl{visibility:hidden}
+  }
+
   @media (max-width:760px){
     .page{padding:22px 16px 48px}
     .head{flex-direction:column; align-items:flex-start}
     .head h1{word-break:break-word}
-    .metrics{grid-template-columns:repeat(2, minmax(0, 1fr))}
-    .metric{border-left:none; border-top:1px solid var(--line)}
-    .metric:nth-child(1),.metric:nth-child(2){border-top:none}
-    .metric:nth-child(even){border-left:1px solid var(--line)}
-    .metric:last-child:nth-child(odd){grid-column:1 / -1}
     .cat{grid-template-columns:92px minmax(0,1fr) 82px; gap:10px}
     .chart{gap:2px}
-    .chart.is-month .col:not(:first-child):not(:last-child):not(:nth-child(5n)) .lbl{visibility:hidden}
+    table{table-layout:auto}
+    th:first-child,td:first-child,th:not(:first-child),td:not(:first-child){width:auto}
   }
 </style>
 </head>
@@ -191,11 +229,18 @@
   <section class="block-sec">
     <h2>每天的样子</h2>
     <div class="ledger-box">
-      <div class="chart $chart_cls">$chart</div>
+      <div class="chart-wrap">
+        <div class="chart-peak-lbl" aria-hidden="true">$chart_peak</div>
+        <div class="chart-guides" aria-hidden="true">
+          <div class="chart-guide top"></div>
+          <div class="chart-guide mid"></div>
+        </div>
+        <div class="chart $chart_cls">$chart</div>
+      </div>
       <div class="chart-legend">
-        <span><i class="sw" style="background:#1B4965"></i>专注</span>
-        <span><i class="sw" style="background:#C86416"></i>消耗</span>
-        <span class="note">柱高按当周期最长一天归一</span>
+        <span><i class="sw" style="background:var(--bar-focus)"></i>专注</span>
+        <span><i class="sw" style="background:var(--bar-cons)"></i>消耗</span>
+        <span class="note">按$period最高一天等比缩放，仅展示专注与消耗（中线为峰值一半）</span>
       </div>
     </div>
   </section>

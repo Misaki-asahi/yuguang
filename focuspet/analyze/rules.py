@@ -8,9 +8,12 @@
 """
 from __future__ import annotations
 
+import os
 import re
+import shutil
 import threading
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -27,6 +30,10 @@ _USER_LOCK = threading.Lock()
 BROWSERS = {
     "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe",
     "opera.exe", "arc.exe", "vivaldi.exe", "360chrome.exe",
+}
+VALID_USER_CATEGORIES = {
+    "deep_work", "shallow_work", "learning",
+    "entertainment", "aimless", "life", "system",
 }
 
 
@@ -102,12 +109,19 @@ def _match_rule(rule: dict, p: str, t: str, par: str) -> bool:
 
 def _write_yaml_atomic(path: Path, obj: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(
-        yaml.safe_dump(obj, allow_unicode=True, sort_keys=False, default_flow_style=None),
-        encoding="utf-8",
-    )
-    tmp.replace(path)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        tmp.write_text(
+            yaml.safe_dump(obj, allow_unicode=True, sort_keys=False, default_flow_style=None),
+            encoding="utf-8",
+        )
+        tmp.replace(path)
+    except Exception:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 class RuleSet:
@@ -204,6 +218,7 @@ class RuleSet:
                     log.info("已将旧版 %d 条手动纠错规则迁入本地个人规则文件（%s）", added, self.user_path)
             # 严禁回写仓库默认 rules.yaml，仅在内存中忽略旧 learned_* 条目
         except Exception:
+            self.rules = list(kept) + list(migrated)
             log.warning("迁移旧版手动规则失败，暂保留原规则列表", exc_info=True)
 
     def _read_user_yaml_unlocked(self) -> list[dict]:
@@ -213,7 +228,13 @@ class RuleSet:
             data = yaml.safe_load(self.user_path.read_text(encoding="utf-8")) or {}
             return [r for r in (data.get("rules") or []) if r.get("when") and r.get("then")]
         except Exception as exc:
-            log.warning("个人规则表解析失败：%s", exc)
+            bak = self.user_path.with_name(f"{self.user_path.name}.corrupt.{int(time.time())}")
+            try:
+                if not bak.exists():
+                    shutil.copy2(self.user_path, bak)
+                log.warning("个人规则表解析失败（已备份至 %s）：%s", bak.name, exc)
+            except OSError:
+                log.warning("个人规则表解析失败：%s", exc)
             return []
 
     def _write_user_yaml_unlocked(self, rules: list[dict]) -> None:
@@ -246,6 +267,7 @@ class RuleSet:
         """仅使用仓库默认规则分类（绝不读取个人习惯规则，供云端上下文隔离使用）。"""
         p, t, par = _norm(proc), _norm(title), _norm(parent)
         default_best: Hit | None = None
+        sens_best: Hit | None = None
         for rule in self.rules:
             if not _match_rule(rule, p, t, par):
                 continue
@@ -259,14 +281,20 @@ class RuleSet:
                 sensitive=bool(then.get("sensitive", False)),
                 source="default",
             )
+            if hit.sensitive and (sens_best is None or hit.weight > sens_best.weight):
+                sens_best = hit
             if default_best is None or hit.weight > default_best.weight:
                 default_best = hit
+        # 只要命中任意敏感规则即强制脱敏，绝不被更高权重的非敏感规则压掉
+        if sens_best is not None:
+            return sens_best
         return default_best or UNKNOWN
 
     def classify(self, proc: str, title: str, parent: str = "") -> Hit:
         p, t, par = _norm(proc), _norm(title), _norm(parent)
 
         default_best: Hit | None = None
+        sens_best: Hit | None = None
         for rule in self.rules:
             if not _match_rule(rule, p, t, par):
                 continue
@@ -280,12 +308,14 @@ class RuleSet:
                 sensitive=bool(then.get("sensitive", False)),
                 source="default",
             )
+            if hit.sensitive and (sens_best is None or hit.weight > sens_best.weight):
+                sens_best = hit
             if default_best is None or hit.weight > default_best.weight:
                 default_best = hit
 
-        # 敏感词与密码管理器属于安全脱敏底线，绝不被个人规则压掉
-        if default_best is not None and default_best.sensitive:
-            return default_best
+        # 敏感词与密码管理器属于安全脱敏底线，任意敏感命中均优先且绝不被个人规则压掉
+        if sens_best is not None:
+            return sens_best
 
         user_pick: tuple[tuple[int, int, int], Hit] | None = None
         for idx, rule in enumerate(self.user_rules):
@@ -345,9 +375,13 @@ class RuleSet:
     ) -> dict | None:
         """新增或按 (proc, keyword) 覆盖一条个人本地规则并热重载。"""
         proc_clean = (proc or "").strip()
-        if not proc_clean or self.user_path is None:
+        cat_clean = str(category or "").strip()
+        if not proc_clean or self.user_path is None or cat_clean not in VALID_USER_CATEGORIES:
             return None
         kw_clean = (keyword or "").strip()[:32]
+        # 绝不允许把默认敏感进程/敏感标题词写入个人习惯规则
+        if self.classify_default_only(proc_clean, kw_clean).sensitive:
+            return None
         now_ts = int(time.time())
 
         when: dict = {"proc": [proc_clean]}
@@ -366,7 +400,7 @@ class RuleSet:
             rid = (
                 str(rules[matched_idx].get("id"))
                 if matched_idx is not None and rules[matched_idx].get("id")
-                else f"user_{now_ts}_{len(rules) + 1}"
+                else f"user_{now_ts}_{uuid.uuid4().hex[:6]}"
             )
             entry = {
                 "id": rid,
@@ -376,7 +410,7 @@ class RuleSet:
                 or f"个人规则：{proc_clean}{('「' + kw_clean + '」') if kw_clean else ''}",
                 "when": when,
                 "then": {
-                    "category": str(category),
+                    "category": cat_clean,
                     "weight": 1.0,
                     "exempt": bool(exempt),
                     "activity": "（个人习惯）",
@@ -393,7 +427,7 @@ class RuleSet:
             "id": rid,
             "proc": proc_clean,
             "keyword": kw_clean,
-            "category": str(category),
+            "category": cat_clean,
             "exempt": bool(exempt),
             "enabled": bool(enabled),
             "updated_ts": now_ts,
@@ -410,6 +444,8 @@ class RuleSet:
         """按 rule_id 更新一条已有个人规则并热重载。"""
         if not rule_id or self.user_path is None:
             return None
+        if category is not None and str(category).strip() not in VALID_USER_CATEGORIES:
+            return None
         with _USER_LOCK:
             rules = self._read_user_yaml_unlocked()
             idx = next((i for i, r in enumerate(rules) if str(r.get("id")) == str(rule_id)), None)
@@ -419,7 +455,7 @@ class RuleSet:
             when = dict(r.get("when") or {})
             then = dict(r.get("then") or {})
             if category is not None:
-                then["category"] = str(category)
+                then["category"] = str(category).strip()
             if exempt is not None:
                 then["exempt"] = bool(exempt)
             if enabled is not None:
@@ -432,6 +468,8 @@ class RuleSet:
                     when.pop("title_contains", None)
             proc_clean = _rule_proc(r)
             kw_now = _rule_keyword({"when": when})
+            if self.classify_default_only(proc_clean, kw_now).sensitive:
+                return None
             r["when"] = when
             r["then"] = then
             r["updated_ts"] = int(time.time())

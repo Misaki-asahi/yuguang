@@ -197,9 +197,9 @@ python -m unittest discover -s tests -v
 ## Privacy
 
 - **Offline by default**: Nothing leaves your machine unless you explicitly fill in a model endpoint in settings.
-- **Automatic screenshot cleanup**: Screenshots stay under `focuspet/data/shots/` and are deleted automatically after 7 days by default.
+- **Automatic screenshot cleanup**: Screenshots stay under `focuspet/data/shots/` (along with archived calibration snapshots under `golden_shots/`) and are deleted automatically after 7 days by default; reverting or clearing a calibration removes unreferenced archived snapshots automatically.
 - **Sensitive apps skipped**: Password managers and banking tools are never screenshotted or logged by title; titles matching sensitive words are masked to `<sensitive>`.
-- **Three privacy modes**: Choose between local-only, masked (default — crops out the taskbar before sending images), or metadata-only.
+- **Three privacy modes**: Choose between local-only (strictly loopback endpoints such as local Ollama), masked (default — crops out the taskbar before sending images), or metadata-only (no screenshots and completely offline).
 - **Isolated personal rules**: Preferences you save from corrections live strictly in `focuspet/data/user_rules.yaml` (gitignored). Every user's rules stay independent, are never uploaded to GitHub, are never overwritten on `git pull`, and are never sent to any external endpoint.
 - **Clean repository**: Databases, user configs, personal rules, screenshots, and reports are excluded via `.gitignore`.
 

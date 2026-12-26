@@ -5,17 +5,17 @@
 """
 from __future__ import annotations
 
-# 一级分类：用于统计，颜色用于时间轴（12.1）
+# 一级分类：用于统计，颜色与网页账本（素纸账本）统一
 CATEGORIES = {
-    "deep_work":     {"label": "深度工作", "color": "#1F4E79"},
+    "deep_work":     {"label": "深度工作", "color": "#1B4965"},
     "shallow_work":  {"label": "浅层工作", "color": "#3B7EA1"},
-    "learning":      {"label": "学习",     "color": "#2A9D8F"},
-    "entertainment": {"label": "娱乐",     "color": "#E07A28"},
-    "aimless":       {"label": "无目的浏览", "color": "#F0A868"},
-    "life":          {"label": "生活",     "color": "#8FA88B"},
-    "system":        {"label": "系统",     "color": "#C9D2DB"},
-    "unknown":       {"label": "未识别",   "color": "#9AA5B1"},
-    "gap":           {"label": "未采集",   "color": "#E3E7EC"},
+    "learning":      {"label": "学习",     "color": "#2A8577"},
+    "entertainment": {"label": "娱乐",     "color": "#C86416"},
+    "aimless":       {"label": "无目的浏览", "color": "#DF9550"},
+    "life":          {"label": "生活",     "color": "#7E997B"},
+    "system":        {"label": "系统",     "color": "#B8C2CC"},
+    "unknown":       {"label": "未识别",   "color": "#8E99A4"},
+    "gap":           {"label": "未采集",   "color": "#CDD3CB"},
 }
 PRODUCTIVE = {"deep_work", "shallow_work", "learning"}
 CONSUMING = {"entertainment", "aimless"}
@@ -42,57 +42,96 @@ def _dur(s: dict) -> int:
     return int(s["end_ts"]) - int(s["start_ts"])
 
 
+LOCKED_SOURCES = {"manual", "user_rules", "sensitive"}
+
+
+def _is_locked(seg: dict) -> bool:
+    return bool(seg.get("locked") or seg.get("user_locked") or seg.get("sensitive")
+                or (seg.get("source") or "") in LOCKED_SOURCES)
+
+
 def merge_segments(segments: list[dict], gap: int = 180, min_len: int = 60) -> list[dict]:
-    """相邻同类且间隔 < gap 秒则合并；合并后短于 min_len 的孤立段并入邻居。"""
+    """相邻同类且间隔 <= gap 秒则合并；合并后短于 min_len 且紧邻（<= gap）的碎段并入邻居。
+
+    硬约束：
+    - 绝不跨越 > gap 秒的无人空白吸收短段，避免把数小时空白算进工作/消耗时长；
+    - 绝不跨越 exempt 豁免边界，也不跨越 manual/user_rules/sensitive 受保护边界合并异类段。
+    """
     if not segments:
         return []
     items = sorted((dict(s) for s in segments), key=lambda x: x["start_ts"])
 
     out: list[dict] = []
     for s in items:
-        if (
-            out
-            and same_kind(out[-1], s)
-            and bool(out[-1].get("exempt")) == bool(s.get("exempt"))
-            and s["start_ts"] - out[-1]["end_ts"] <= gap
-        ):
+        if out:
             last = out[-1]
-            d1, d2 = max(1, _dur(last)), max(1, _dur(s))
-            c1 = float(last.get("confidence") or 0)
-            c2 = float(s.get("confidence") or 0)
-            last["confidence"] = round((c1 * d1 + c2 * d2) / (d1 + d2), 4)
-            if _dur(s) > _dur(last) and s.get("activity"):
-                last["activity"] = s["activity"]
-            last["end_ts"] = max(last["end_ts"], s["end_ts"])
-            if not last.get("shot_ref"):
-                last["shot_ref"] = s.get("shot_ref")
-        else:
-            out.append(dict(s))
+            l_lock, s_lock = _is_locked(last), _is_locked(s)
+            same_lock_and_src = (
+                l_lock == s_lock
+                and (not l_lock or (last.get("source") or "") == (s.get("source") or ""))
+            )
+            # 受保护段要求类别严格相等，防止人工改为 learning 后被 same_kind 吞回 deep_work；
+            # 同时尊重 on_task 边界，避免中途声明或变更目标后前后段合并丢失 on_task
+            cat_match = (last["category"] == s["category"]) if l_lock else same_kind(last, s)
+            if (
+                same_lock_and_src
+                and cat_match
+                and last.get("on_task") == s.get("on_task")
+                and bool(last.get("exempt")) == bool(s.get("exempt"))
+                and s["start_ts"] - last["end_ts"] <= gap
+            ):
+                d1, d2 = max(1, _dur(last)), max(1, _dur(s))
+                c1 = float(last.get("confidence") or 0)
+                c2 = float(s.get("confidence") or 0)
+                last["confidence"] = round((c1 * d1 + c2 * d2) / (d1 + d2), 4)
+                if _dur(s) > _dur(last) and s.get("activity"):
+                    last["activity"] = s["activity"]
+                last["end_ts"] = max(last["end_ts"], s["end_ts"])
+                if not last.get("shot_ref"):
+                    last["shot_ref"] = s.get("shot_ref")
+                continue
+        out.append(dict(s))
 
-    # 二次清理：时间轴上画不出来的碎段并进邻居
+    # 二次清理：仅吸收在真实时间上紧邻（间隔 <= gap）且非受保护的短碎片
     i = 0
     while i < len(out):
         s = out[i]
-        if _dur(s) >= min_len or len(out) == 1:
+        if _dur(s) >= min_len or len(out) == 1 or _is_locked(s):
             i += 1
             continue
         prev = out[i - 1] if i > 0 else None
         nxt = out[i + 1] if i + 1 < len(out) else None
-        # 二次吸收短碎片时也绝不跨越 exempt 豁免边界，避免把免打扰段吞入非豁免邻居
-        if prev is not None and bool(prev.get("exempt")) != bool(s.get("exempt")):
+        # 二次吸收绝不跨空白（> gap）、绝不跨 exempt/受保护边界，也不跨任意 on_task 目标边界
+        if prev is not None and (
+            s["start_ts"] - prev["end_ts"] > gap
+            or bool(prev.get("exempt")) != bool(s.get("exempt"))
+            or _is_locked(prev)
+            or prev.get("on_task") != s.get("on_task")
+        ):
             prev = None
-        if nxt is not None and bool(nxt.get("exempt")) != bool(s.get("exempt")):
+        if nxt is not None and (
+            nxt["start_ts"] - s["end_ts"] > gap
+            or bool(nxt.get("exempt")) != bool(s.get("exempt"))
+            or _is_locked(nxt)
+            or nxt.get("on_task") != s.get("on_task")
+        ):
             nxt = None
         if prev is None and nxt is None:
             i += 1
             continue
 
-        pick_prev = None
         if prev and nxt:
-            pick_prev = same_kind(prev, s) or (
-                not same_kind(nxt, s)
-                and abs(_dur(prev) - _dur(s)) <= abs(_dur(nxt) - _dur(s))
-            )
+            p_same = same_kind(prev, s)
+            n_same = same_kind(nxt, s)
+            if p_same != n_same:
+                pick_prev = p_same
+            else:
+                g_prev = max(0, s["start_ts"] - prev["end_ts"])
+                g_nxt = max(0, nxt["start_ts"] - s["end_ts"])
+                if g_prev != g_nxt:
+                    pick_prev = g_prev < g_nxt
+                else:
+                    pick_prev = abs(_dur(prev) - _dur(s)) <= abs(_dur(nxt) - _dur(s))
         elif prev:
             pick_prev = True
         else:
@@ -120,15 +159,27 @@ def attach_shots(segments: list[dict], samples: list) -> list[dict]:
     """给每个块挂一张代表性截图，并记下这张图拍的是哪个窗口。
 
     截图 10 分钟一张，而进程判定 5 秒一条，两者经常对不上——报告里就会出现
-    「进程写 Qoder、图里是微信」。所以：优先挑**同一窗口**的图，同时把图的
+    「进程写编辑器、图里是聊天软件」。所以：优先挑**同一窗口**的图，同时把图的
     拍摄时刻和当时的前台进程一起记下来，让「图不对」这件事在报告里看得见。
+    敏感窗口段绝不挂任何截图。
     """
     shots = sorted(((int(r["ts"]), r["shot"], (r["proc"] or ""))
-                    for r in samples if r["shot"]), key=lambda x: x[0])
+                    for r in samples
+                    if r["shot"] and not ("sensitive" in r.keys() and r["sensitive"])),
+                   key=lambda x: x[0])
     if not shots:
         return segments
 
     for seg in segments:
+        if (
+            seg.get("sensitive")
+            or (seg.get("source") or "") == "sensitive"
+            or "敏感窗口" in str(seg.get("activity") or "")
+        ):
+            seg["shot_ref"] = None
+            seg["shot_ts"] = None
+            seg["shot_proc"] = None
+            continue
         if seg.get("shot_ref"):
             continue
         start, end = int(seg["start_ts"]), int(seg["end_ts"])
@@ -174,7 +225,7 @@ def to_blocks(segments: list[dict]) -> list[dict]:
     return blocks
 
 
-def metrics(blocks: list[dict], idle_minutes: float = 0.0) -> dict:
+def metrics(blocks: list[dict], idle_minutes: float = 0.0, has_goal: bool | None = None) -> dict:
     real = [b for b in blocks if b["category"] not in EXCLUDED]
     total = sum(_dur(b) for b in real) / 60.0
     by_cat: dict[str, float] = {}
@@ -194,9 +245,8 @@ def metrics(blocks: list[dict], idle_minutes: float = 0.0) -> dict:
     awake = total
     ratio = (productive / awake) if awake > 0 else 0.0
 
-    # 当天到底有没有「参照物」：on_task 全为空说明一次判定都没发生（没声明过目标）。
-    # 这时候 focus=0 不是「没专注」，而是「没法统计」——展示层必须区分这两件事。
-    goal_tracked = any(b.get("on_task") is not None for b in real)
+    # 当天是否声明了目标：优先采纳显式 has_goal，避免声明目标但全天只用 life/system/unknown 时误报未声明
+    goal_tracked = bool(has_goal) or any(b.get("on_task") is not None for b in real)
 
     return {
         "total_minutes": round(total, 1),
@@ -236,7 +286,7 @@ def summary_line(m: dict, prev_focus: float | None = None, last_goal: str = "") 
         line = (f"今天未声明目标，专注未统计"
                 f"（深度工作 {fmt_duration(m.get('deep_minutes', 0))}）")
         if last_goal:
-            line += f"　[沿用上次：{last_goal}]"
+            line += f" · 沿用上次目标：{last_goal}"
         return line
 
     focus = m["focus_minutes"]

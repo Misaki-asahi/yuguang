@@ -8,7 +8,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
-_CHECK_SVG = (Path(__file__).resolve().parents[1] / "assets" / "check.svg").as_posix()
+_ASSETS = Path(__file__).resolve().parents[1] / "assets"
+_CHECK_SVG = (_ASSETS / "check.svg").as_posix()
+_CHEVRON_DOWN_SVG = (_ASSETS / "chevron-down.svg").as_posix()
+_CHEVRON_UP_SVG = (_ASSETS / "chevron-up.svg").as_posix()
 
 APP_STYLE = """
 QWidget {
@@ -24,6 +27,9 @@ QFrame#surface, QFrame#ledgerStrip {
     border: 1px solid #DFE3DE;
     border-radius: 8px;
 }
+QFrame#surface QLabel {
+    background: transparent;
+}
 QFrame#vdiv {
     background-color: #DFE3DE;
     min-width: 1px;
@@ -35,11 +41,20 @@ QFrame#hdiv {
     max-height: 1px;
 }
 
-/* ---------- 状态圆点 + 克制状态签 ---------- */
+/* ---------- 状态圆点 + 无边框克制状态签（避免误判为可点击按钮） ---------- */
 QFrame#statusBadge {
-    background-color: #FFFFFF;
-    border: 1px solid #DFE3DE;
-    border-radius: 6px;
+    background-color: #EDF3EF;
+    border: none;
+    border-radius: 11px;
+}
+QFrame#statusBadge[status="running"] {
+    background-color: #EDF3EF;
+}
+QFrame#statusBadge[status="resting"] {
+    background-color: #FDF2E9;
+}
+QFrame#statusBadge[status="paused"] {
+    background-color: #ECEEEB;
 }
 QFrame#statusDot {
     min-width: 8px;
@@ -150,8 +165,11 @@ QPushButton:hover {
 QPushButton:pressed {
     background-color: #EAECE8;
 }
+QPushButton:focus {
+    border-color: #1B4965;
+}
 QPushButton:disabled {
-    color: #8C95A1;
+    color: #596370;
     border-color: #DFE3DE;
     background-color: #F1F2EE;
 }
@@ -171,19 +189,27 @@ QPushButton#primary:hover {
 QPushButton#primary:pressed {
     background-color: #102D3F;
 }
+QPushButton#primary:focus {
+    border: 2px solid #E5A93C;
+    padding: 6px 13px;
+}
 
 QPushButton#preset {
-    background-color: #F1F2EE;
-    color: #434C59;
-    border: 1px solid #DFE3DE;
+    background-color: #FFFFFF;
+    color: #1B4965;
+    border: 1px solid #C8D3DC;
     border-radius: 6px;
     padding: 5px 10px;
     font-size: 12px;
+    font-weight: 500;
 }
-QPushButton#preset:hover {
-    background-color: #FFFFFF;
+QPushButton#preset:hover, QPushButton#preset:focus {
+    background-color: #EDF3F7;
     border-color: #1B4965;
-    color: #1B4965;
+    color: #153B52;
+}
+QPushButton#preset:pressed {
+    background-color: #E0EAF1;
 }
 
 QPushButton#rest {
@@ -194,7 +220,7 @@ QPushButton#rest {
     padding: 7px 12px;
     font-weight: 600;
 }
-QPushButton#rest:hover {
+QPushButton#rest:hover, QPushButton#rest:focus {
     background-color: #FDF4EC;
     border-color: #9A3F08;
 }
@@ -205,21 +231,31 @@ QPushButton#rest[active="true"] {
 }
 QPushButton#rest[active="true"]:hover {
     background-color: #7D3206;
+    border-color: #5C2304;
+}
+QPushButton#rest[active="true"]:focus {
+    background-color: #7D3206;
+    border: 2px solid #FDE68A;
+    padding: 6px 11px;
 }
 
 QPushButton#danger {
-    background-color: transparent;
-    color: #596370;
-    border: 1px solid #DFE3DE;
+    background-color: #FFFFFF;
+    color: #991B1B;
+    border: 1px solid #DFC3C3;
     font-size: 12px;
+    font-weight: 500;
 }
-QPushButton#danger:hover {
+QPushButton#danger:hover, QPushButton#danger:focus {
     background-color: #FEF2F2;
     border-color: #DC2626;
-    color: #B91C1C;
+    color: #991B1B;
+}
+QPushButton#danger:pressed {
+    background-color: #FEE2E2;
 }
 
-/* ---------- 表单控件 ---------- */
+/* ---------- 表单控件（统一素纸矢量箭头与齐平高度，告别原生拼接感） ---------- */
 QComboBox, QSpinBox, QDoubleSpinBox, QTimeEdit, QLineEdit {
     background-color: #FFFFFF;
     color: #171B21;
@@ -229,11 +265,79 @@ QComboBox, QSpinBox, QDoubleSpinBox, QTimeEdit, QLineEdit {
     min-height: 22px;
     font-size: 13px;
 }
+QComboBox {
+    padding-right: 26px;
+}
+QSpinBox, QDoubleSpinBox, QTimeEdit {
+    padding: 3px 22px 3px 9px;
+    min-height: 24px;
+}
+QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled, QTimeEdit:disabled, QLineEdit:disabled {
+    background-color: #F2F4F1;
+    color: #7B8591;
+    border-color: #DCE1DB;
+}
 QComboBox:hover, QSpinBox:hover, QDoubleSpinBox:hover, QTimeEdit:hover, QLineEdit:hover {
     border-color: #8F9A93;
 }
 QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QTimeEdit:focus, QLineEdit:focus {
     border-color: #1B4965;
+}
+QComboBox::drop-down {
+    subcontrol-origin: padding;
+    subcontrol-position: top right;
+    width: 24px;
+    border: none;
+    background: transparent;
+}
+QComboBox::down-arrow {
+    image: url("__CHEVRON_DOWN_SVG__");
+    width: 10px;
+    height: 10px;
+}
+QComboBox QAbstractItemView {
+    background-color: #FFFFFF;
+    color: #171B21;
+    border: 1px solid #C2C9C1;
+    selection-background-color: #EDF3F7;
+    selection-color: #1B4965;
+    outline: none;
+    padding: 3px;
+}
+
+QSpinBox::up-button, QDoubleSpinBox::up-button, QTimeEdit::up-button {
+    subcontrol-origin: border;
+    subcontrol-position: top right;
+    width: 19px;
+    min-height: 14px;
+    border: none;
+    border-left: 1px solid #EAEDE8;
+    border-top-right-radius: 5px;
+    background-color: transparent;
+}
+QSpinBox::down-button, QDoubleSpinBox::down-button, QTimeEdit::down-button {
+    subcontrol-origin: border;
+    subcontrol-position: bottom right;
+    width: 19px;
+    min-height: 14px;
+    border: none;
+    border-left: 1px solid #EAEDE8;
+    border-bottom-right-radius: 5px;
+    background-color: transparent;
+}
+QSpinBox::up-button:hover, QDoubleSpinBox::up-button:hover, QTimeEdit::up-button:hover,
+QSpinBox::down-button:hover, QDoubleSpinBox::down-button:hover, QTimeEdit::down-button:hover {
+    background-color: #F1F4F2;
+}
+QSpinBox::up-arrow, QDoubleSpinBox::up-arrow, QTimeEdit::up-arrow {
+    image: url("__CHEVRON_UP_SVG__");
+    width: 8px;
+    height: 8px;
+}
+QSpinBox::down-arrow, QDoubleSpinBox::down-arrow, QTimeEdit::down-arrow {
+    image: url("__CHEVRON_DOWN_SVG__");
+    width: 8px;
+    height: 8px;
 }
 
 QCheckBox {
@@ -242,15 +346,25 @@ QCheckBox {
     color: #171B21;
     font-size: 13px;
 }
+QCheckBox:focus {
+    color: #1B4965;
+}
+QCheckBox:disabled {
+    color: #7B8591;
+}
 QCheckBox::indicator {
     width: 15px;
     height: 15px;
-    border: 1px solid #9AA39C;
+    border: 1px solid #737E77;
     border-radius: 3px;
     background-color: #FFFFFF;
 }
 QCheckBox::indicator:hover {
     border-color: #1B4965;
+}
+QCheckBox::indicator:disabled {
+    background-color: #ECEEEB;
+    border-color: #B9C1B9;
 }
 QCheckBox::indicator:checked {
     background-color: #1B4965;
@@ -262,29 +376,42 @@ QScrollArea {
     background: transparent;
 }
 
-QGroupBox {
-    background-color: #FFFFFF;
-    border: 1px solid #DFE3DE;
-    border-radius: 8px;
-    margin-top: 10px;
-    padding: 16px 14px 12px 14px;
-    font-size: 12px;
-    font-weight: 600;
-    color: #434C59;
-}
-QGroupBox QLabel {
+/* ---------- 纤细无箭头素纸滚动条 ---------- */
+QScrollBar:vertical {
     background: transparent;
-    color: #171B21;
+    width: 8px;
+    margin: 2px 0 2px 0;
 }
-QGroupBox QLabel#hint {
-    color: #596370;
+QScrollBar::handle:vertical {
+    background: #B5BEB6;
+    border-radius: 4px;
+    min-height: 28px;
 }
-QGroupBox::title {
-    subcontrol-origin: margin;
-    subcontrol-position: top left;
-    left: 12px;
-    padding: 0 6px;
-    background-color: #F6F7F5;
+QScrollBar::handle:vertical:hover {
+    background: #8C978F;
+}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
+    background: transparent;
+    height: 0px;
+}
+QScrollBar:horizontal {
+    background: transparent;
+    height: 8px;
+    margin: 0 2px 0 2px;
+}
+QScrollBar::handle:horizontal {
+    background: #B5BEB6;
+    border-radius: 4px;
+    min-width: 28px;
+}
+QScrollBar::handle:horizontal:hover {
+    background: #8C978F;
+}
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal,
+QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {
+    background: transparent;
+    width: 0px;
 }
 
 /* ---------- 页签（FixDialog 双页签统一素纸风格） ---------- */
@@ -312,14 +439,19 @@ QTabBar::tab {
 QTabBar::tab:selected {
     background-color: #FFFFFF;
     color: #1B4965;
-    border-bottom: 2px solid #1B4965;
+    border-top: 2px solid #1B4965;
+    padding-top: 6px;
 }
 QTabBar::tab:hover:!selected {
     color: #171B21;
     background-color: #E8EAE5;
 }
+QTabBar::tab:focus {
+    border-bottom: 2px solid #9A3F08;
+    color: #1B4965;
+}
 
-/* ---------- 表格 ---------- */
+/* ---------- 表格与表内嵌控件留白 ---------- */
 QTableWidget {
     background-color: #FFFFFF;
     alternate-background-color: #FAFBF9;
@@ -330,6 +462,18 @@ QTableWidget {
     selection-color: #171B21;
     font-size: 13px;
 }
+QWidget#cellWrap {
+    background: transparent;
+}
+QWidget#cellWrap QComboBox {
+    min-height: 20px;
+    padding: 2px 22px 2px 8px;
+    font-size: 12px;
+}
+QWidget#cellWrap QPushButton {
+    padding: 3px 10px;
+    font-size: 12px;
+}
 QHeaderView::section {
     background-color: #F1F2EE;
     color: #434C59;
@@ -338,6 +482,12 @@ QHeaderView::section {
     border: none;
     border-bottom: 1px solid #DFE3DE;
     padding: 7px 8px;
+}
+QHeaderView::section:first {
+    border-top-left-radius: 5px;
+}
+QHeaderView::section:last {
+    border-top-right-radius: 5px;
 }
 
 /* ---------- 菜单（桌宠右键与托盘菜单） ---------- */
@@ -358,11 +508,11 @@ QMenu::item:selected {
     color: #1B4965;
 }
 QMenu::item:disabled {
-    color: #8C95A1;
+    color: #596370;
 }
 QMenu::separator {
     height: 1px;
     background: #DFE3DE;
     margin: 4px 8px;
 }
-""".replace("__CHECK_SVG__", _CHECK_SVG)
+""".replace("__CHECK_SVG__", _CHECK_SVG).replace("__CHEVRON_DOWN_SVG__", _CHEVRON_DOWN_SVG).replace("__CHEVRON_UP_SVG__", _CHEVRON_UP_SVG)

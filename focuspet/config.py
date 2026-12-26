@@ -7,12 +7,16 @@ config.yaml 缺失或损坏时用默认值重建，旧文件改名备份，绝�
 from __future__ import annotations
 
 import copy
+import logging
 import os
 import shutil
 import time
+import uuid
 from pathlib import Path
 
 import yaml
+
+_log = logging.getLogger("focuspet.config")
 
 ROOT = Path(__file__).resolve().parent          # focuspet/
 CONFIG_PATH = ROOT / "config.yaml"
@@ -81,7 +85,7 @@ DEFAULTS = {
         "sensitive_procs": [
             "KeePass.exe", "1Password.exe", "Bitwarden.exe", "KeePassXC.exe",
         ],
-        "sensitive_keywords": ["密码", "转账", "工资", "身份证", "银行卡"],
+        "sensitive_keywords": ["密码", "转账", "支付", "身份证", "银行卡"],
     },
     "retention": {
         "shots_days": 7,          # 截图只留一周（磁盘大头）
@@ -106,8 +110,6 @@ DEFAULTS = {
     "report": {
         "time": "22:00",
         "weekly_day": 6,           # 0=周一 … 6=周日，默认周日晚上出周报
-        "weekly_time": "21:00",
-        "monthly_time": "21:00",   # 每月最后一天这个点出月报
         "open_browser": True,
         "browser": "",             # 留空则自动找 Edge / Chrome / Firefox
         "label_port": 18923,       # 本地每日账单标注服务端口（只监听 127.0.0.1）
@@ -116,11 +118,14 @@ DEFAULTS = {
 
 
 def _merge(base: dict, override: dict) -> dict:
-    """递归合并，override 覆盖 base；只认 base 里已有的键，防止配置膨胀。"""
+    """递归合并配置；base 中为 dict 的段落若被非 dict 覆盖则保留默认并告警。"""
     out = copy.deepcopy(base)
     for k, v in (override or {}).items():
-        if k in out and isinstance(out[k], dict) and isinstance(v, dict):
-            out[k] = _merge(out[k], v)
+        if k in out and isinstance(out[k], dict):
+            if isinstance(v, dict):
+                out[k] = _merge(out[k], v)
+            else:
+                _log.warning("配置段落 %r 类型非法（期望映射），已保留默认配置", k)
         else:
             out[k] = v
     return out
@@ -132,7 +137,7 @@ def ensure_dirs() -> None:
 
 
 def load(path: Path | str | None = None) -> dict:
-    """读取配置；文件损坏时备份并回退默认值。"""
+    """读取配置；文件损坏或缺少显式隐私档时按 fail-closed 降为 meta_only。"""
     ensure_dirs()
     path = Path(path) if path else CONFIG_PATH
     if not path.exists():
@@ -145,26 +150,47 @@ def load(path: Path | str | None = None) -> dict:
         if not isinstance(raw, dict):
             raise ValueError("配置文件顶层必须是映射")
         cfg = _merge(DEFAULTS, raw)
+        # 对已存在的配置文件，未显式声明合法 privacy.mode 一律 fail-closed 降为 meta_only，绝不默许外发
+        raw_priv = raw.get("privacy")
+        raw_priv_mode = (
+            str(raw_priv.get("mode") or "").strip().lower()
+            if isinstance(raw_priv, dict) and "mode" in raw_priv else ""
+        )
+        if raw_priv_mode not in ("masked", "local", "meta_only"):
+            _log.warning("隐私档配置缺失或无效（%r），已按 fail-closed 降为 meta_only", raw_priv_mode)
+            cfg["privacy"]["mode"] = "meta_only"
+        else:
+            cfg["privacy"]["mode"] = raw_priv_mode
+        # analyze.mode 同样做大小写归一化与白名单校验，非法值 fail-closed 降为 rules_only
+        a_mode = str(cfg.get("analyze", {}).get("mode") or "").strip().lower()
+        if a_mode not in ("rules_only", "local", "cloud"):
+            _log.warning("分析模式配置无效（%r），已按 fail-closed 降为 rules_only", a_mode)
+            cfg["analyze"]["mode"] = "rules_only"
+        else:
+            cfg["analyze"]["mode"] = a_mode
         # 老配置只有 pet_enabled；迁移成三档 pet_mode（top / desktop / hidden）
         old_ui = raw.get("ui") if isinstance(raw.get("ui"), dict) else {}
         if "pet_mode" not in old_ui and "pet_enabled" in old_ui:
             cfg["ui"]["pet_mode"] = "top" if old_ui["pet_enabled"] else "hidden"
         return cfg
-    except Exception:
+    except Exception as exc:
         backup = path.with_suffix(f".broken-{time.strftime('%Y%m%d-%H%M%S')}.yaml")
         try:
             shutil.copy2(path, backup)
         except OSError:
             pass
         cfg = copy.deepcopy(DEFAULTS)
+        # 配置文件损坏时采用 fail-closed：隐私档降为 meta_only，防止意外放开外发
+        cfg["privacy"]["mode"] = "meta_only"
         save(cfg, path)
+        _log.warning("配置文件解析失败（%s），已备份至 %s 并以 meta_only 隐私档重建", exc, backup.name)
         return cfg
 
 
 def save(cfg: dict, path: Path | str | None = None) -> None:
     path = Path(path) if path else CONFIG_PATH
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     with open(tmp, "w", encoding="utf-8") as f:
         yaml.safe_dump(cfg, f, allow_unicode=True, sort_keys=False)
     os.replace(tmp, path)

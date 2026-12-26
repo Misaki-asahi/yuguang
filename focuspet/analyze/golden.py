@@ -8,16 +8,18 @@ from __future__ import annotations
 
 import bisect
 import json
+import os
 import random
 import re
 import shutil
 import threading
 import time
+import uuid
 from collections import Counter
 from pathlib import Path
 
 from .. import config, goalkind
-from ..capture.store import day_of
+from ..capture.store import day_bounds, day_of
 from . import aggregate, vlm
 from .rules import RuleSet
 
@@ -74,9 +76,16 @@ def _hm(ts: int) -> str:
 
 def _write_json_atomic(path: Path, obj: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(path)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(path)
+    except Exception:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def export_draft(
@@ -108,7 +117,9 @@ def export_draft(
             list(
                 store.conn.execute(
                     "SELECT ts, proc, title, parent FROM sample"
-                    " WHERE ts >= ? AND idle = 0 AND (settled IS NULL OR settled = 1)"
+                    " WHERE ts >= ? AND idle = 0 AND sensitive = 0"
+                    " AND (title IS NULL OR title <> '<sensitive>')"
+                    " AND (settled IS NULL OR settled = 1)"
                     " ORDER BY ts",
                     (min_ts,),
                 )
@@ -122,17 +133,36 @@ def export_draft(
 
     for b in blocks:
         st, et = int(b["start_ts"]), int(b["end_ts"])
+        cur_act = str(b["activity"] or "")
+        # 绝不把敏感窗口段导出到评测集
+        if "敏感窗口" in cur_act:
+            continue
+        is_prot = bool(
+            hasattr(store, "is_protected_range")
+            and store.is_protected_range(b["date"], st, et)
+        )
         lo = bisect.bisect_left(sample_ts, st)
         hi = bisect.bisect_left(sample_ts, et)
 
         win_counter: Counter[tuple[str, str, str]] = Counter()
+        has_rule_sens = False
         for r in samples[lo:hi]:
             proc = (r["proc"] or "").strip()
             if not proc:
                 continue
             title = (r["title"] or "").strip()
+            if title == "<sensitive>":
+                has_rule_sens = True
+                break
             parent = (r["parent"] or "").strip()
+            if ruleset.classify_default_only(proc, title, parent).sensitive:
+                has_rule_sens = True
+                break
             win_counter[(proc, title, parent)] += 1
+        if has_rule_sens or (
+            hasattr(store, "is_sensitive_range") and store.is_sensitive_range(b["date"], st, et)
+        ):
+            continue
 
         top_windows = [
             {"proc": p, "title": t, "parent": par, "count": c}
@@ -141,6 +171,8 @@ def export_draft(
         dom_proc = top_windows[0]["proc"] if top_windows else ""
         dom_title = top_windows[0]["title"] if top_windows else ""
         dom_parent = top_windows[0]["parent"] if top_windows else ""
+        if dom_proc and ruleset.classify(dom_proc, dom_title, dom_parent).source == "user":
+            is_prot = True
 
         goal = store.active_goal(st)
         goal_text = goal["text"] if goal else ""
@@ -164,8 +196,9 @@ def export_draft(
                 "goal_text": goal_text,
                 "goal_kind": goal_kind,
                 "is_volatile": bool(dom_proc and ruleset.is_volatile(dom_proc)),
+                "is_protected": is_prot,
                 "current_category": b["category"],
-                "current_activity": b["activity"] or "",
+                "current_activity": cur_act,
                 "current_confidence": round(float(b["confidence"] or 0.0), 3),
                 "expected_category": "",
                 "expected_on_task": None,
@@ -303,9 +336,9 @@ def predict_item(item: dict, ruleset: RuleSet) -> dict:
 
 
 def _shot_matches_item(item: dict) -> tuple[bool, str]:
-    """校验截图是否存在且确实归属该时间段与主导进程，防止错位图误导 VLM 评测。"""
+    """校验截图位于安全数据目录内且确实归属该时间段与主导进程，防止路径越界或错位图。"""
     shot_ref = (item.get("shot_ref") or "").strip()
-    if not shot_ref or not (Path(config.DATA) / shot_ref).exists():
+    if not shot_ref or vlm.safe_data_image_path(shot_ref) is None:
         return False, "no_shot"
     dom_proc = (item.get("dominant_proc") or "").strip().lower()
     shot_proc = (item.get("shot_proc") or "").strip().lower()
@@ -321,17 +354,51 @@ def _shot_matches_item(item: dict) -> tuple[bool, str]:
     return True, ""
 
 
+def _is_item_protected(item: dict, ruleset: RuleSet) -> bool:
+    """个人规则命中、手工纠错或敏感窗口段绝不发送给外部模型评测。"""
+    if item.get("is_protected") or item.get("is_sensitive"):
+        return True
+    if str(item.get("source") or "") in ("user_rules", "manual", "sensitive"):
+        return True
+    act = str(item.get("current_activity") or "")
+    if "敏感窗口" in act or act == "（个人习惯）" or act.startswith("人工修正"):
+        return True
+    dom_proc = str(item.get("dominant_proc") or "").strip()
+    dom_title = str(item.get("dominant_title") or "").strip()
+    dom_parent = str(item.get("dominant_parent") or "").strip()
+    if dom_title == "<sensitive>":
+        return True
+    if dom_proc or dom_title:
+        hit = ruleset.classify(dom_proc, dom_title, dom_parent)
+        if hit.source == "user" or hit.sensitive:
+            return True
+    for w in item.get("top_windows") or []:
+        wt = str(w.get("title") or "").strip()
+        wp = str(w.get("proc") or "").strip()
+        if wt == "<sensitive>":
+            return True
+        if wp or wt:
+            wh = ruleset.classify(wp, wt, str(w.get("parent") or ""))
+            if wh.source == "user" or wh.sensitive:
+                return True
+    return False
+
+
 def predict_item_vlm(
     item: dict,
     ruleset: RuleSet,
     cfg: dict,
     analyze_fn=None,
 ) -> dict:
-    """rules+vlm 混合预测：仅对 unknown 或 volatile 且本地留有同窗截图的条目调用视觉模型。"""
+    """rules+vlm 混合预测：仅对非受保护的 unknown/volatile 且留有同窗安全截图的条目调模型。"""
     base = predict_item(item, ruleset)
+    if _is_item_protected(item, ruleset):
+        return {**base, "vlm_status": "skipped_protected"}
     need_vlm = base["predicted_category"] == "unknown" or bool(item.get("is_volatile"))
     if not need_vlm:
         return {**base, "vlm_status": "skipped_rule"}
+    if analyze_fn is None and not vlm.enabled(cfg):
+        return {**base, "vlm_status": "disabled"}
 
     ok_shot, reason = _shot_matches_item(item)
     if not ok_shot:
@@ -349,6 +416,8 @@ def predict_item_vlm(
     title = item.get("dominant_title") or ""
     mid = (st + et) // 2
     timeline = [(st, proc, title)]
+    # 规则候选仅取默认规则结果，严禁把个人规则结果拼进外部模型 Prompt
+    def_hit = ruleset.classify_default_only(proc, title, item.get("dominant_parent") or "")
     batch = {
         "start_ts": st,
         "end_ts": et,
@@ -358,8 +427,8 @@ def predict_item_vlm(
         "prev": "",
         "focus": f"{_hm(st)}-{_hm(et)}",
         "cands": (
-            f"{base['predicted_category']}（{aggregate.label(base['predicted_category'])}）"
-            if base["predicted_category"] != "unknown"
+            f"{def_hit.category}（{aggregate.label(def_hit.category)}）"
+            if def_hit.category != "unknown"
             else ""
         ),
     }
@@ -439,7 +508,10 @@ def evaluate(
     mismatches: list[dict] = []
     predictions: dict[str, str] = {}
     outcomes: dict[str, bool] = {}
-    vlm_stats = {"called": 0, "ok": 0, "no_shot": 0, "shot_mismatch": 0, "error": 0, "skipped_cap": 0}
+    vlm_stats = {
+        "called": 0, "ok": 0, "no_shot": 0, "shot_mismatch": 0,
+        "error": 0, "skipped_cap": 0, "skipped_protected": 0,
+    }
 
     for item in items:
         exp = (item.get("expected_category") or "").strip()
@@ -453,26 +525,30 @@ def evaluate(
         labeled += 1
         if with_vlm:
             base_pred = predict_item(item, rs)
-            need_vlm = base_pred["predicted_category"] == "unknown" or bool(item.get("is_volatile"))
-            if need_vlm:
-                ok_shot, reason = _shot_matches_item(item)
-                if not ok_shot:
-                    pred = {**base_pred, "vlm_status": reason}
-                    vlm_stats[reason] = vlm_stats.get(reason, 0) + 1
-                elif vlm_stats["called"] >= max_vlm:
-                    pred = {**base_pred, "vlm_status": "skipped_cap"}
-                    vlm_stats["skipped_cap"] += 1
-                else:
-                    if analyze_fn is None and vlm_stats["called"] > 0 and delay_sec > 0:
-                        time.sleep(delay_sec)
-                    vlm_stats["called"] += 1
-                    pred = predict_item_vlm(item, rs, active_cfg, analyze_fn=analyze_fn)
-                    if pred.get("vlm_status") == "ok":
-                        vlm_stats["ok"] += 1
-                    else:
-                        vlm_stats["error"] += 1
+            if _is_item_protected(item, rs):
+                pred = {**base_pred, "vlm_status": "skipped_protected"}
+                vlm_stats["skipped_protected"] += 1
             else:
-                pred = base_pred
+                need_vlm = base_pred["predicted_category"] == "unknown" or bool(item.get("is_volatile"))
+                if need_vlm:
+                    ok_shot, reason = _shot_matches_item(item)
+                    if not ok_shot:
+                        pred = {**base_pred, "vlm_status": reason}
+                        vlm_stats[reason] = vlm_stats.get(reason, 0) + 1
+                    elif vlm_stats["called"] >= max_vlm:
+                        pred = {**base_pred, "vlm_status": "skipped_cap"}
+                        vlm_stats["skipped_cap"] += 1
+                    else:
+                        if analyze_fn is None and vlm_stats["called"] > 0 and delay_sec > 0:
+                            time.sleep(delay_sec)
+                        vlm_stats["called"] += 1
+                        pred = predict_item_vlm(item, rs, active_cfg, analyze_fn=analyze_fn)
+                        if pred.get("vlm_status") == "ok":
+                            vlm_stats["ok"] += 1
+                        else:
+                            vlm_stats["error"] += 1
+                else:
+                    pred = base_pred
         else:
             pred = predict_item(item, rs)
         pcat = pred["predicted_category"]
@@ -615,9 +691,11 @@ def format_report(result: dict, max_mismatches: int = 15) -> str:
     ]
     if result.get("vlm_stats"):
         vs = result["vlm_stats"]
+        prot_s = f" / 受保护跳过 {vs.get('skipped_protected', 0)}" if vs.get("skipped_protected") else ""
         lines.append(
             f"VLM 统计：调用 {vs['called']} 次（成功 {vs['ok']} / 失败 {vs['error']} / "
-            f"无截图 {vs['no_shot']} / 错位图跳过 {vs.get('shot_mismatch', 0)} / 达上限跳过 {vs['skipped_cap']}）"
+            f"无截图 {vs['no_shot']} / 错位图跳过 {vs.get('shot_mismatch', 0)} / "
+            f"达上限跳过 {vs['skipped_cap']}{prot_s}）"
         )
     if result["invalid_labels"]:
         bad = "、".join(f"{x['id']}({x['value']})" for x in result["invalid_labels"][:10])
@@ -723,6 +801,71 @@ def stats_summary(golden_path: Path | str | None = None) -> tuple[int, int]:
     return labeled, len(items)
 
 
+def _load_golden_unlocked(gpath: Path) -> dict:
+    """安全读取 golden.json；若文件损坏则备份后以空结构重建，绝不让接口 500 崩掉。"""
+    if not gpath.exists():
+        return _empty_payload()
+    try:
+        data = json.loads(gpath.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("items"), list):
+            return data
+        raise ValueError("golden.json 顶层结构非法")
+    except Exception as exc:
+        bak = gpath.with_name(f"{gpath.name}.corrupt.{int(time.time())}")
+        try:
+            if not bak.exists():
+                shutil.copy2(gpath, bak)
+        except OSError:
+            pass
+        return _empty_payload()
+
+
+def _cleanup_unreferenced_archived_shot(items: list[dict], shot_ref: str | None) -> None:
+    """当某条校准被撤销或清空后，先断开对应日报引用再删除不再被引用的 golden_shots/ 归档图。"""
+    ref = str(shot_ref or "").strip().replace("\\", "/")
+    if not ref.startswith("golden_shots/"):
+        return
+    if any(str(it.get("shot_ref") or "").strip().replace("\\", "/") == ref for it in items):
+        return
+    target = vlm.safe_data_image_path(ref)
+    if target is None:
+        return
+    try:
+        data_dir = Path(config.DATA).resolve()
+        if target.relative_to(data_dir).as_posix().startswith("golden_shots/"):
+            from .. import maintenance
+            maintenance.detach_golden_shot_ref(target.name)
+            target.unlink(missing_ok=True)
+    except (ValueError, OSError):
+        pass
+
+
+def get_raw_item(
+    day: str,
+    start_ts: int,
+    end_ts: int,
+    golden_path: Path | str | None = None,
+) -> dict | None:
+    """按 (date, start_ts, end_ts) 精确读取原始金标条目（不过滤已清空校准的记录，供撤销核验原值）。"""
+    gpath = Path(golden_path or config.GOLDEN_PATH)
+    st, et = int(start_ts), int(end_ts)
+    with _FILE_LOCK:
+        if not gpath.exists():
+            return None
+        try:
+            data = json.loads(gpath.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        for it in data.get("items") or []:
+            if (
+                it.get("date") == day
+                and int(it.get("start_ts", 0)) == st
+                and int(it.get("end_ts", 0)) == et
+            ):
+                return dict(it)
+    return None
+
+
 def day_labels(day: str, golden_path: Path | str | None = None) -> dict[str, dict]:
     """读取某一天的已标注条目，按 'start_ts-end_ts' 返回映射。"""
     gpath = Path(golden_path or config.GOLDEN_PATH)
@@ -749,6 +892,8 @@ def day_labels(day: str, golden_path: Path | str | None = None) -> dict[str, dic
             "expected_on_task": exp_ot,
             "note": note,
             "shot_ref": (it.get("shot_ref") or "").strip(),
+            "orig_category": str(it.get("orig_category") or it.get("current_category") or "").strip(),
+            "orig_activity": str(it.get("orig_activity") or it.get("current_activity") or "").strip(),
         }
     return out
 
@@ -760,6 +905,7 @@ def _build_item_from_store(
     start_ts: int,
     end_ts: int,
     meta: dict | None = None,
+    trusted_orig: tuple[str, str] | None = None,
 ) -> dict:
     """从数据库（或兜底 meta）构造一条完整的金标记录。"""
     meta = meta or {}
@@ -768,12 +914,16 @@ def _build_item_from_store(
     block_row = None
     goal = None
 
+    is_prot = False
+    src_val = ""
     if store is not None:
         with store._lock:
             samples = list(
                 store.conn.execute(
                     "SELECT proc, title, parent FROM sample"
-                    " WHERE ts >= ? AND ts < ? AND idle = 0 AND (settled IS NULL OR settled = 1)",
+                    " WHERE ts >= ? AND ts < ? AND idle = 0 AND sensitive = 0"
+                    " AND (title IS NULL OR title <> '<sensitive>')"
+                    " AND (settled IS NULL OR settled = 1)",
                     (st, et),
                 )
             )
@@ -781,12 +931,29 @@ def _build_item_from_store(
                 "SELECT * FROM block WHERE date = ? AND start_ts = ? AND end_ts = ? LIMIT 1",
                 (date, st, et),
             ).fetchone()
+            an_rows = store.conn.execute(
+                "SELECT source FROM analysis WHERE date = ? AND start_ts < ? AND end_ts > ?",
+                (date, et, st),
+            ).fetchall()
+            an_srcs = {str(r["source"] or "") for r in an_rows}
+            if "sensitive" in an_srcs:
+                src_val, is_prot = "sensitive", True
+            elif "manual" in an_srcs:
+                src_val, is_prot = "manual", True
+            elif "user_rules" in an_srcs:
+                src_val, is_prot = "user_rules", True
         win_counter: Counter[tuple[str, str, str]] = Counter()
         for r in samples:
             proc = (r["proc"] or "").strip()
             if not proc:
                 continue
-            win_counter[(proc, (r["title"] or "").strip(), (r["parent"] or "").strip())] += 1
+            title = (r["title"] or "").strip()
+            parent = (r["parent"] or "").strip()
+            if ruleset.classify_default_only(proc, title, parent).sensitive:
+                is_prot = True
+                src_val = "sensitive"
+                continue
+            win_counter[(proc, title, parent)] += 1
         top_windows = [
             {"proc": p, "title": t, "parent": par, "count": c}
             for (p, t, par), c in win_counter.most_common(3)
@@ -796,9 +963,17 @@ def _build_item_from_store(
     dom_proc = top_windows[0]["proc"] if top_windows else str(meta.get("dominant_proc") or "")
     dom_title = top_windows[0]["title"] if top_windows else str(meta.get("dominant_title") or "")
     dom_parent = top_windows[0]["parent"] if top_windows else str(meta.get("dominant_parent") or "")
+    if dom_proc or dom_title:
+        h_chk = ruleset.classify(dom_proc, dom_title, dom_parent)
+        if h_chk.source == "user" or h_chk.sensitive:
+            is_prot = True
+            if not src_val:
+                src_val = "sensitive" if h_chk.sensitive else "user_rules"
 
     cur_cat = (block_row["category"] if block_row else None) or str(meta.get("current_category") or "")
     cur_act = (block_row["activity"] if block_row else None) or str(meta.get("current_activity") or "")
+    if "敏感窗口" in cur_act or cur_act.startswith("人工修正"):
+        is_prot = True
     cur_conf = (
         float(block_row["confidence"] or 0.0)
         if block_row is not None
@@ -810,6 +985,15 @@ def _build_item_from_store(
     if shot_ts is None:
         shot_ts = meta.get("shot_ts")
     shot_proc = (block_row["shot_proc"] if "shot_proc" in bkeys else None) or meta.get("shot_proc") or ""
+
+    # 首次构建条目时，原分类/原活动优先采信本机权威来源（trusted_orig 或数据库当前值），
+    # 绝不让不受信任的客户端 meta.orig_category 覆盖数据库真实原值
+    if trusted_orig is not None:
+        orig_cat_val = str(trusted_orig[0] or cur_cat)
+        orig_act_val = str(trusted_orig[1] or cur_act)
+    else:
+        orig_cat_val = cur_cat or str(meta.get("orig_category") or "")
+        orig_act_val = cur_act or str(meta.get("orig_activity") or "")
 
     return {
         "date": date,
@@ -827,8 +1011,12 @@ def _build_item_from_store(
         "goal_text": goal["text"] if goal else str(meta.get("goal_text") or ""),
         "goal_kind": (goal["kind"] if goal and "kind" in goal.keys() else "") or str(meta.get("goal_kind") or ""),
         "is_volatile": bool(dom_proc and ruleset.is_volatile(dom_proc)),
+        "is_protected": is_prot,
+        "source": src_val,
         "current_category": cur_cat,
         "current_activity": cur_act,
+        "orig_category": orig_cat_val,
+        "orig_activity": orig_act_val,
         "current_confidence": round(cur_conf, 3),
         "expected_category": "",
         "expected_on_task": None,
@@ -837,21 +1025,18 @@ def _build_item_from_store(
 
 
 def _archive_shot(item: dict) -> bool:
-    """将金标条目关联的截图归档到 golden_shots/，防止随默认保留策略清理。"""
+    """将金标条目关联的截图归档到 golden_shots/（仅允许合法图片文件，按归档时刻起算保留期）。"""
     shot_ref = (item.get("shot_ref") or "").strip().replace("\\", "/")
     if not shot_ref:
         return False
-    data_dir = Path(config.DATA).resolve()
-    src = (data_dir / shot_ref).resolve()
-    try:
-        rel = src.relative_to(data_dir)
-    except ValueError:
+    src = vlm.safe_data_image_path(shot_ref)
+    if src is None:
         item["shot_ref"] = None
         return False
+    data_dir = Path(config.DATA).resolve()
+    rel = src.relative_to(data_dir)
     if rel.as_posix().startswith("golden_shots/"):
-        return src.is_file()
-    if not src.is_file():
-        return False
+        return True
 
     date_str = re.sub(r"[^0-9A-Za-z_-]", "", str(item.get("date") or "unknown")) or "unknown"
     st = int(item.get("start_ts") or 0)
@@ -861,7 +1046,12 @@ def _archive_shot(item: dict) -> bool:
     archive_dir.mkdir(parents=True, exist_ok=True)
     dst = archive_dir / f"{date_str}_{st}_{et}{ext}"
     if not dst.exists():
-        shutil.copy2(src, dst)
+        # 使用 copyfile + 刷新 mtime 为当前归档时刻，避免刚归档的老截图因源图旧 mtime 被保留策略立刻误删
+        shutil.copyfile(src, dst)
+        try:
+            os.utime(dst, None)
+        except OSError:
+            pass
 
     item.setdefault("orig_shot_ref", shot_ref)
     item["shot_ref"] = f"golden_shots/{dst.name}"
@@ -914,6 +1104,8 @@ def upsert_label(
     note: str = "",
     golden_path: Path | str | None = None,
     meta: dict | None = None,
+    is_protected: bool | None = None,
+    trusted_orig: tuple[str, str] | None = None,
 ) -> dict:
     """新增或更新一条金标标注并原子写回 golden.json。"""
     exp_cat = (expected_category or "").strip()
@@ -929,10 +1121,7 @@ def upsert_label(
     gpath = Path(golden_path or config.GOLDEN_PATH)
 
     with _FILE_LOCK:
-        if gpath.exists():
-            data = json.loads(gpath.read_text(encoding="utf-8"))
-        else:
-            data = _empty_payload()
+        data = _load_golden_unlocked(gpath)
         items = data.setdefault("items", [])
 
         target = None
@@ -959,7 +1148,7 @@ def upsert_label(
                     "labeled_total": labeled_total,
                     "shot_archived": False,
                 }
-            rec = _build_item_from_store(store, ruleset, date, st, et, meta=meta)
+            rec = _build_item_from_store(store, ruleset, date, st, et, meta=meta, trusted_orig=trusted_orig)
             target = {"id": _next_id(items)}
             target.update(rec)
             items.append(target)
@@ -969,9 +1158,26 @@ def upsert_label(
         target["expected_category"] = exp_cat
         target["expected_on_task"] = expected_on_task
         target["note"] = note_str
+        is_cleared = (not exp_cat and expected_on_task is None and not note_str)
+        if is_cleared:
+            if is_protected is False:
+                target["is_protected"] = False
+                if target.get("source") == "manual":
+                    target["source"] = ""
+            old_shot = target.get("shot_ref")
+            if str(old_shot or "").replace("\\", "/").startswith("golden_shots/"):
+                target["shot_ref"] = target.get("orig_shot_ref") or None
+                _cleanup_unreferenced_archived_shot(items, old_shot)
+        elif is_protected:
+            target["is_protected"] = True
+            if not target.get("source"):
+                target["source"] = "manual"
+        if (exp_cat or expected_on_task is not None) and meta:
+            target.setdefault("orig_category", str(target.get("current_category") or meta.get("orig_category") or ""))
+            target.setdefault("orig_activity", str(target.get("current_activity") or meta.get("orig_activity") or ""))
 
         archived = False
-        if exp_cat or expected_on_task is not None or note_str:
+        if not is_cleared:
             archived = _archive_shot(target)
 
         _write_json_atomic(gpath, data)
@@ -987,6 +1193,109 @@ def upsert_label(
             "labeled_total": labeled_total,
             "shot_archived": bool(archived),
         }
+
+
+def upsert_labels_batch(
+    store,
+    ruleset: RuleSet,
+    entries: list[dict],
+    golden_path: Path | str | None = None,
+    default_protected: bool = False,
+) -> tuple[list[dict], int]:
+    """在单次锁与单次原子写盘中批量更新 golden.json，避免中途失败造成部分写入。"""
+    normalized: list[tuple[str, int, int, str, bool | None, str, dict | None, bool]] = []
+    for e in entries:
+        is_revert = bool(e.get("revert_to_orig"))
+        exp_cat = "" if is_revert else str(e.get("expected_category") or "").strip()
+        if exp_cat and exp_cat not in VALID_CATEGORIES:
+            raise ValueError(f"非法类别：{exp_cat}")
+        exp_ot = None if is_revert else e.get("expected_on_task")
+        if exp_ot is not None and not isinstance(exp_ot, bool):
+            raise ValueError("expected_on_task 必须是 true、false 或 null")
+        day = str(e.get("date") or "").strip()
+        st, et = int(e.get("start_ts") or 0), int(e.get("end_ts") or 0)
+        if not day or st <= 0 or st >= et:
+            raise ValueError("日期或时间范围无效")
+        note_str = "" if is_revert else str(e.get("note") or "").strip()
+        meta = e.get("meta") if isinstance(e.get("meta"), dict) else None
+        mark_prot = False if is_revert else bool(
+            default_protected
+            or e.get("is_protected")
+            or e.get("apply_to_db")
+            or e.get("remember_rule")
+        )
+        normalized.append((day, st, et, exp_cat, exp_ot, note_str, meta, mark_prot))
+
+    gpath = Path(golden_path or config.GOLDEN_PATH)
+    results: list[dict] = []
+    with _FILE_LOCK:
+        data = _load_golden_unlocked(gpath)
+        items = data.setdefault("items", [])
+        dirty = False
+
+        for day, st, et, exp_cat, exp_ot, note_str, meta, mark_prot in normalized:
+            target = None
+            for it in items:
+                if (
+                    it.get("date") == day
+                    and int(it.get("start_ts", 0)) == st
+                    and int(it.get("end_ts", 0)) == et
+                ):
+                    target = it
+                    break
+            is_cleared = (not exp_cat and exp_ot is None and not note_str)
+            if target is None:
+                if is_cleared:
+                    results.append({
+                        "ok": True, "id": "", "expected_category": "",
+                        "expected_on_task": None, "note": "", "shot_archived": False,
+                    })
+                    continue
+                rec = _build_item_from_store(store, ruleset, day, st, et, meta=meta)
+                target = {"id": _next_id(items)}
+                target.update(rec)
+                items.append(target)
+            else:
+                _backfill_shot_meta(target, store, day, st, et, meta)
+
+            target["expected_category"] = exp_cat
+            target["expected_on_task"] = exp_ot
+            target["note"] = note_str
+            if is_cleared:
+                if not mark_prot:
+                    target["is_protected"] = False
+                    if target.get("source") == "manual":
+                        target["source"] = ""
+                old_shot = target.get("shot_ref")
+                if str(old_shot or "").replace("\\", "/").startswith("golden_shots/"):
+                    target["shot_ref"] = target.get("orig_shot_ref") or None
+                    _cleanup_unreferenced_archived_shot(items, old_shot)
+            elif mark_prot:
+                target["is_protected"] = True
+                if not target.get("source"):
+                    target["source"] = "manual"
+            if (exp_cat or exp_ot is not None) and meta:
+                target.setdefault("orig_category", str(target.get("current_category") or meta.get("orig_category") or ""))
+                target.setdefault("orig_activity", str(target.get("current_activity") or meta.get("orig_activity") or ""))
+            archived = False
+            if not is_cleared:
+                archived = _archive_shot(target)
+            dirty = True
+            results.append({
+                "ok": True,
+                "id": target.get("id", ""),
+                "expected_category": exp_cat,
+                "expected_on_task": exp_ot,
+                "note": note_str,
+                "shot_archived": bool(archived),
+            })
+
+        if dirty:
+            _write_json_atomic(gpath, data)
+        labeled_total = sum(
+            1 for x in items if (x.get("expected_category") or "").strip() in VALID_CATEGORIES
+        )
+    return results, labeled_total
 
 
 def archive_existing_shots(golden_path: Path | str | None = None) -> dict:
@@ -1025,7 +1334,10 @@ def import_labels(
     import_path: Path | str,
     golden_path: Path | str | None = None,
 ) -> dict:
-    """从浏览器导出的 JSON 文件批量导入校准条目（含勾选的个人本地规则）。"""
+    """从浏览器导出的 JSON 文件批量导入校准条目（含勾选的个人本地规则）。
+
+    强校验日期与时间边界、拦截敏感窗口段、标记人工校准保护，且在连库模式下只信库内真实进程写规则。
+    """
     raw = json.loads(Path(import_path).read_text(encoding="utf-8"))
     entries = raw.get("items") if isinstance(raw, dict) else raw
     if not isinstance(entries, list):
@@ -1037,10 +1349,21 @@ def import_labels(
     for e in entries:
         if not isinstance(e, dict):
             continue
-        date = str(e.get("date") or "")
+        date = str(e.get("date") or "").strip()
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
+            continue
         st = int(e.get("start_ts") or 0)
         et = int(e.get("end_ts") or 0)
-        exp_cat = str(e.get("expected_category") or "")
+        try:
+            d_start, d_end = day_bounds(date)
+        except Exception:
+            continue
+        if st < d_start or et > d_end or st >= et:
+            continue
+        if store is not None and hasattr(store, "is_sensitive_range") \
+                and store.is_sensitive_range(date, st, et):
+            continue
+        exp_cat = str(e.get("expected_category") or "").strip()
         meta = e.get("meta") if isinstance(e.get("meta"), dict) else e
 
         res = upsert_label(
@@ -1054,21 +1377,26 @@ def import_labels(
             note=str(e.get("note") or ""),
             golden_path=golden_path,
             meta=meta,
+            is_protected=True,
         )
         total_labeled = res["labeled_total"]
         if res.get("id"):
             imported += 1
 
         if e.get("remember_rule") and exp_cat in VALID_CATEGORIES and ruleset is not None:
-            proc = str((meta or {}).get("dominant_proc") or "").strip()
-            title = str((meta or {}).get("dominant_title") or "").strip()
-            if (not proc or not title) and store is not None and st < et:
+            proc, title = "", ""
+            if store is not None and st < et:
                 dp, dt, _ = store.dominant_window(st, et)
-                proc = proc or dp
-                title = title or dt
-            if proc:
+                proc, title = dp, dt
+            else:
+                proc = str((meta or {}).get("dominant_proc") or "").strip()
+                title = str((meta or {}).get("dominant_title") or "").strip()
+            if proc and title != "<sensitive>" and not ruleset.classify_default_only(proc, title).sensitive:
                 raw_kw = e.get("rule_keyword")
                 kw = _extract_keyword(title) if raw_kw is None else str(raw_kw).strip()
+                # 导入离线 JSON 时同样拦截多用途浏览器空关键词全局规则，避免误覆整款浏览器
+                if ruleset.is_multi_purpose(proc) and not kw:
+                    continue
                 if ruleset.upsert_user_rule(
                     proc, exp_cat, keyword=kw, exempt=bool(e.get("rule_exempt", False))
                 ):
