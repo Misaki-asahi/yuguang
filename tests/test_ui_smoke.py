@@ -39,6 +39,7 @@ class TestUISmoke(unittest.TestCase):
                 patch.object(config, "PENDING_JSONL", t / "pending.jsonl"),
                 patch.object(config, "GOLDEN_PATH", t / "golden.json"),
                 patch.object(config, "CONFIG_PATH", t / "config.yaml"),
+                patch.object(config, "USER_RULES_PATH", t / "user_rules.yaml"),
             ):
                 store = Store(t / "ui.db")
                 try:
@@ -58,7 +59,7 @@ class TestUISmoke(unittest.TestCase):
                         cfg=cfg,
                         store=store,
                         judge=Judge(cfg, store),
-                        rules=RuleSet(rules_p),
+                        rules=RuleSet(rules_p, user_path=t / "user_rules.yaml"),
                         paused=False,
                         pet=None,
                     )
@@ -66,6 +67,7 @@ class TestUISmoke(unittest.TestCase):
                     panel = ControlPanel(fake_app)
                     panel._timer.stop()
                     self.assertGreaterEqual(len(panel._preset_buttons), 3)
+                    self.assertNotIn("金标", panel.lbl_stats.text())
 
                     # 触发第一个快捷目标预设
                     panel._preset_buttons[0].click()
@@ -84,12 +86,36 @@ class TestUISmoke(unittest.TestCase):
                     qt_app.processEvents()
                     self.assertEqual(fake_app.judge.rest_remaining(), 0)
 
-                    # FixDialog 切换「显示今日全部时间段」
+                    # FixDialog 双页签切换、保存个人规则并在「我的习惯规则」页签管理
                     dlg = FixDialog(fake_app)
+                    self.assertEqual(dlg.tabs.count(), 2)
                     self.assertEqual(dlg.table.rowCount(), 1)
                     dlg.chk_show_all.setChecked(True)
                     qt_app.processEvents()
                     self.assertEqual(dlg.table.rowCount(), 2)
+
+                    # 给第 1 行（now-1200..now-600）补一条采样，勾选记住规则与免提醒，触发保存并验证我的习惯规则列表
+                    store.bulk_insert_samples([
+                        (now - 1100, "CustomTool.exe", "本地关键词测试", None, None, 0, 0, 1),
+                    ])
+                    dlg._load_blocks()
+                    dlg.table.cellWidget(0, 4).setCurrentIndex(2)
+                    dlg.table.item(0, 5).setText("本地关键词")
+                    dlg.table.cellWidget(0, 6)._chk.setChecked(True)
+                    dlg.table.cellWidget(0, 7)._chk.setChecked(True)
+                    with patch("PySide6.QtWidgets.QMessageBox.information"):
+                        dlg._save_blocks()
+                    self.assertEqual(dlg.rules_table.rowCount(), 1)
+                    self.assertEqual(dlg.rules_table.item(0, 1).text(), "CustomTool.exe")
+
+                    # 修改关键词并保存，随后删除
+                    dlg.rules_table.item(0, 2).setText("新关键词")
+                    with patch("PySide6.QtWidgets.QMessageBox.information"):
+                        dlg._save_user_rules()
+                    self.assertEqual(fake_app.rules.list_user_rules()[0]["keyword"], "新关键词")
+                    rid = fake_app.rules.list_user_rules()[0]["id"]
+                    dlg._delete_user_rule(rid)
+                    self.assertEqual(dlg.rules_table.rowCount(), 0)
                     dlg.close()
 
                     # SettingsDialog 构造与关闭

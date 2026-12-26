@@ -2,10 +2,9 @@
 """纠错回流（设计方案 3.6）。
 
 三类用途按性价比排序：应用级白名单 > 关键词规则 > 提示词样例。
-不做在线微调——样本量不够、成本高、可控性差，个人工具完全没必要。
-
-2026-11-12：以前只写 correction 表、不改 block，等于改了也不显示。
-现在真正改分类，并且可以把这次纠正固化成一条规则，避免同样的窗口天天错。
+所有用户个人纠错规则只写入本地私有 `data/user_rules.yaml`：
+- 不修改仓库共享的 `config/rules.yaml`（拉取更新不覆盖、永不上传 GitHub）；
+- 严禁拼入任何发往云端模型的 Prompt（严格本地生效）。
 """
 from __future__ import annotations
 
@@ -13,7 +12,6 @@ import re
 import time
 from pathlib import Path
 
-from .. import config
 from ..analyze import golden
 from ..analyze.rules import RuleSet
 from ..log import get
@@ -40,10 +38,19 @@ class Corrections:
     def __init__(self, store):
         self.store = store
 
-    def apply(self, block_id: int, new_cat: str, scope: str = "day",
-              make_rule: bool = False, ruleset=None,
-              save_golden: bool = True, golden_path: Path | str | None = None) -> dict:
-        """改一个时间块的分类；make_rule=True 固化规则，save_golden=True 沉淀进金标集。"""
+    def apply(
+        self,
+        block_id: int,
+        new_cat: str,
+        scope: str = "day",
+        make_rule: bool = False,
+        exempt: bool = False,
+        keyword: str | None = None,
+        ruleset: RuleSet | None = None,
+        save_golden: bool = True,
+        golden_path: Path | str | None = None,
+    ) -> dict:
+        """改一个时间块的分类；make_rule=True 写入本地个人规则，save_golden=True 静默记录校准样例。"""
         day = time.strftime("%Y-%m-%d", time.localtime())
         blocks = {int(b["id"]): dict(b) for b in self.store.blocks(day)}
         block = blocks.get(int(block_id))
@@ -51,17 +58,19 @@ class Corrections:
             raise ValueError(f"找不到时间块 #{block_id}（只支持改今天的）")
         old = block["category"]
 
+        # 严格只修改选中的这一段，不回溯改写当天其他已入库的时间段
         self.store.set_block_category(int(block_id), new_cat)
         self.store._exec(
             "INSERT INTO correction(block_id, old_cat, new_cat, scope, created_ts)"
             " VALUES(?,?,?,?,?)",
-            (int(block_id), old, new_cat, scope, int(time.time())))
+            (int(block_id), old, new_cat, scope, int(time.time())),
+        )
 
         rule = None
         if make_rule:
-            rule = self._append_rule(block, new_cat)
-            if rule and ruleset is not None:
-                ruleset.load()          # 立即生效，不用重启
+            rule = self._save_user_rule(
+                block, new_cat, exempt=exempt, keyword=keyword, ruleset=ruleset
+            )
 
         golden_id = ""
         if save_golden and new_cat in golden.VALID_CATEGORIES:
@@ -87,37 +96,42 @@ class Corrections:
                 )
                 golden_id = res.get("id", "")
             except Exception:
-                log.debug("纠错同步写入金标失败（不影响纠错保存）", exc_info=True)
+                log.debug("纠错同步写入校准集失败（不影响纠错保存）", exc_info=True)
 
-        log.info("纠错：block=%s %s → %s%s", block_id, old, new_cat,
-                 "（已加规则）" if rule else "")
-        return {"block_id": int(block_id), "old": old, "new": new_cat,
-                "scope": scope, "rule": rule, "golden_id": golden_id}
+        log.info(
+            "纠错：block=%s %s → %s%s",
+            block_id, old, new_cat, "（已记住本地个人规则）" if rule else "",
+        )
+        return {
+            "block_id": int(block_id),
+            "old": old,
+            "new": new_cat,
+            "scope": scope,
+            "rule": rule,
+            "golden_id": golden_id,
+        }
 
-    def _append_rule(self, block: dict, cat: str) -> dict | None:
-        """按这段时间里出现最多的进程/标题生成一条规则，追加到 rules.yaml。"""
-        proc, title, n = self.store.dominant_window(block["start_ts"], block["end_ts"])
+    def _save_user_rule(
+        self,
+        block: dict,
+        cat: str,
+        exempt: bool = False,
+        keyword: str | None = None,
+        ruleset: RuleSet | None = None,
+    ) -> dict | None:
+        """把用户确认的规则写入本地私有 data/user_rules.yaml 并立刻热生效。"""
+        proc, title, _ = self.store.dominant_window(block["start_ts"], block["end_ts"])
         if not proc:
             return None
-        kw = _rule_keyword(title)
-        stamp = time.strftime("%Y%m%d_%H%M%S")
-        rid = f"learned_{stamp}"
-        when = f'{{proc: ["{proc}"]'
-        if kw:
-            when += f', title_contains: ["{kw}"]'
-        when += "}"
-        activity = "（手动纠正）"
-        block_text = (
-            f"\n  # {time.strftime('%Y-%m-%d')} 手动纠错（block {block['id']}）\n"
-            f"  - id: {rid}\n"
-            f"    note: 手动纠错：{proc}{('「' + kw + '」') if kw else ''}\n"
-            f"    when: {when}\n"
-            f"    then: {{category: {cat}, weight: 0.85, activity: {activity}}}\n")
-        path = Path(config.RULES_PATH)
-        try:
-            with open(path, "a", encoding="utf-8") as f:
-                f.write(block_text)
-        except OSError as exc:
-            log.warning("写规则失败：%s", exc)
+        kw = _rule_keyword(title) if keyword is None else str(keyword).strip()
+        rs = ruleset if ruleset is not None else RuleSet()
+        saved = rs.upsert_user_rule(proc, cat, keyword=kw, exempt=bool(exempt))
+        if saved is None:
             return None
-        return {"id": rid, "proc": proc, "keyword": kw, "category": cat}
+        return {
+            "id": saved["id"],
+            "proc": proc,
+            "keyword": kw,
+            "category": cat,
+            "exempt": bool(exempt),
+        }

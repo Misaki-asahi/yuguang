@@ -227,6 +227,7 @@ rules:
                 patch.object(config, "DB_PATH", t / "app.db"),
                 patch.object(config, "PENDING_JSONL", t / "pending.jsonl"),
                 patch.object(config, "RULES_PATH", rules_p),
+                patch.object(config, "USER_RULES_PATH", t / "user_rules.yaml"),
             ):
                 app = App(cfg, ui=True)
                 events = []
@@ -257,6 +258,69 @@ rules:
                     self.assertEqual(events[1][0], 2)
                 finally:
                     app.store.close()
+
+    def test_user_rule_exempt_gate_and_vlm_skip(self):
+        from focuspet.analyze import vlm
+        from focuspet.analyze.rules import RuleSet
+        from focuspet.analyze.scheduler import Scheduler
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            def_p = t / "rules.yaml"
+            usr_p = t / "user_rules.yaml"
+            def_p.write_text(
+                """
+version: 1
+volatile:
+  - Gemini.exe
+rules:
+  - id: r_gemini
+    when: {proc: [Gemini.exe]}
+    then: {category: entertainment, weight: 0.8, activity: 玩AI}
+""",
+                encoding="utf-8",
+            )
+            rs = RuleSet(def_p, user_path=usr_p)
+            rs.upsert_user_rule("Gemini.exe", "entertainment", keyword="测试豁免", exempt=True)
+
+            cfg = copy.deepcopy(config.DEFAULTS)
+            cfg["analyze"]["mode"] = "local"
+            cfg["analyze"]["endpoint"] = "http://127.0.0.1:11434/v1"
+            cfg["analyze"]["model"] = "qwen2-vl"
+            cfg["analyze"]["trust_vlm_volatile"] = True
+
+            with patch.object(config, "PENDING_JSONL", t / "pending.jsonl"):
+                store = Store(t / "exempt.db")
+                try:
+                    t0 = _ts(19, 0)
+                    store.set_goal("写项目代码", ts=t0 - 60, kind="work")
+                    shot = t / "shots" / "a.jpg"
+                    shot.parent.mkdir(parents=True, exist_ok=True)
+                    shot.write_bytes(b"img")
+
+                    samples = []
+                    for s in range(0, 300, 5):
+                        samples.append((t0 + s, "Gemini.exe", "测试豁免页面", None, "shots/a.jpg" if s == 10 else None, 0, 0, 1))
+                    store.bulk_insert_samples(samples)
+
+                    # 1) 快轨应继承个人规则的 exempt=True，Judge 放行不提醒
+                    tail = Scheduler(cfg, store, rs).live_tail_block(now=t0 + 295)
+                    self.assertIsNotNone(tail)
+                    self.assertTrue(tail["exempt"])
+                    v = Judge(cfg, store).evaluate(tail, now=t0 + 295)
+                    self.assertEqual(v.level, 0)
+                    self.assertEqual(v.reason, "exempt")
+
+                    # 2) 即使进程在 volatile 列表，命中个人规则锁定段后不应发给 VLM 重判
+                    sched = Scheduler(cfg, store, rs)
+                    with patch.object(vlm, "analyze", side_effect=AssertionError("不应该对个人规则锁定段调用 VLM")):
+                        ok = sched.process_window(t0, t0 + 900)
+                        self.assertTrue(ok)
+                    rows = store.analyses(day_of(t0))
+                    self.assertEqual(len(rows), 1)
+                    self.assertEqual(rows[0]["source"], "user_rules")
+                finally:
+                    store.close()
 
 
 if __name__ == "__main__":

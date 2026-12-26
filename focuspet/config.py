@@ -19,6 +19,7 @@ CONFIG_PATH = ROOT / "config.yaml"
 RULES_PATH = ROOT / "config" / "rules.yaml"
 
 DATA = ROOT / "data"
+USER_RULES_PATH = DATA / "user_rules.yaml"
 SHOTS = DATA / "shots"
 REPORTS = DATA / "reports"
 LOGS = DATA / "logs"

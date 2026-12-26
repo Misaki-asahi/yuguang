@@ -18,7 +18,7 @@ MAX_BODY_BYTES = 1024 * 1024
 
 
 def _maybe_apply_db(store, date: str, start_ts: int, end_ts: int, cat: str) -> bool:
-    """勾选「同时修正账单分类」时，同步更新 block 与 analysis 表的类别。"""
+    """勾选「同时修正账单分类」时，同步更新该段 block 与 analysis 表的类别。"""
     if not store or cat not in golden.VALID_CATEGORIES:
         return False
     with store._lock:
@@ -30,6 +30,36 @@ def _maybe_apply_db(store, date: str, start_ts: int, end_ts: int, cat: str) -> b
         return False
     store.set_block_category(int(row["id"]), cat)
     return True
+
+
+def _maybe_save_user_rule(
+    store,
+    ruleset: RuleSet,
+    payload: dict,
+    start_ts: int,
+    end_ts: int,
+    cat: str,
+) -> dict | None:
+    """勾选「记住规则」时，将个人习惯写入本地 user_rules.yaml 并热生效。"""
+    if not payload.get("remember_rule") or ruleset is None or cat not in golden.VALID_CATEGORIES:
+        return None
+    meta = payload.get("meta") if isinstance(payload.get("meta"), dict) else {}
+    proc = str(meta.get("dominant_proc") or "").strip()
+    title = str(meta.get("dominant_title") or "").strip()
+    if (not proc or not title) and store is not None and int(start_ts) < int(end_ts):
+        dp, dt, _ = store.dominant_window(int(start_ts), int(end_ts))
+        proc = proc or dp
+        title = title or dt
+    if not proc:
+        return None
+    raw_kw = payload.get("rule_keyword")
+    kw = golden._extract_keyword(title) if raw_kw is None else str(raw_kw).strip()
+    return ruleset.upsert_user_rule(
+        proc,
+        cat,
+        keyword=kw,
+        exempt=bool(payload.get("rule_exempt", False)),
+    )
 
 
 def _make_handler(store, ruleset: RuleSet, golden_path: Path | str | None):
@@ -107,16 +137,19 @@ def _make_handler(store, ruleset: RuleSet, golden_path: Path | str | None):
             try:
                 if isinstance(data.get("items"), list):
                     saved = 0
+                    rules_saved = 0
                     labeled_total = 0
                     for item in data["items"]:
                         if not isinstance(item, dict):
                             continue
+                        st_i = int(item.get("start_ts") or 0)
+                        et_i = int(item.get("end_ts") or 0)
                         res = golden.upsert_label(
                             store,
                             ruleset,
                             date=str(item.get("date") or ""),
-                            start_ts=int(item.get("start_ts") or 0),
-                            end_ts=int(item.get("end_ts") or 0),
+                            start_ts=st_i,
+                            end_ts=et_i,
                             expected_category=str(item.get("expected_category") or ""),
                             expected_on_task=item.get("expected_on_task"),
                             note=str(item.get("note") or ""),
@@ -127,24 +160,30 @@ def _make_handler(store, ruleset: RuleSet, golden_path: Path | str | None):
                             _maybe_apply_db(
                                 store,
                                 str(item.get("date") or ""),
-                                int(item.get("start_ts") or 0),
-                                int(item.get("end_ts") or 0),
+                                st_i,
+                                et_i,
                                 res["expected_category"],
                             )
+                        if _maybe_save_user_rule(
+                            store, ruleset, item, st_i, et_i, res["expected_category"]
+                        ):
+                            rules_saved += 1
                         labeled_total = res["labeled_total"]
                         saved += 1
                     self._send_json(
                         200,
-                        {"ok": True, "saved": saved, "labeled_total": labeled_total},
+                        {"ok": True, "saved": saved, "rules_saved": rules_saved, "labeled_total": labeled_total},
                     )
                     return
 
+                st_i = int(data.get("start_ts") or 0)
+                et_i = int(data.get("end_ts") or 0)
                 res = golden.upsert_label(
                     store,
                     ruleset,
                     date=str(data.get("date") or ""),
-                    start_ts=int(data.get("start_ts") or 0),
-                    end_ts=int(data.get("end_ts") or 0),
+                    start_ts=st_i,
+                    end_ts=et_i,
                     expected_category=str(data.get("expected_category") or ""),
                     expected_on_task=data.get("expected_on_task"),
                     note=str(data.get("note") or ""),
@@ -155,10 +194,16 @@ def _make_handler(store, ruleset: RuleSet, golden_path: Path | str | None):
                     res["db_updated"] = _maybe_apply_db(
                         store,
                         str(data.get("date") or ""),
-                        int(data.get("start_ts") or 0),
-                        int(data.get("end_ts") or 0),
+                        st_i,
+                        et_i,
                         res["expected_category"],
                     )
+                saved_rule = _maybe_save_user_rule(
+                    store, ruleset, data, st_i, et_i, res["expected_category"]
+                )
+                res["rule_saved"] = bool(saved_rule)
+                if saved_rule:
+                    res["rule_id"] = saved_rule["id"]
                 self._send_json(200, res)
             except (ValueError, TypeError) as exc:
                 self._send_json(400, {"ok": False, "error": str(exc)})

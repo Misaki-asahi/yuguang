@@ -63,9 +63,9 @@ Almost everyone who works or studies on a PC has felt this gap:
   - Once a goal is set (with one-click presets in the panel), it only nudges after sustained distraction. Studying, doing unrelated productive work, or toggling **Rest Mode** keeps alerts silent.
 - **Friendly desktop pet**
   - The Juyuan desktop pet supports **Always on Top**, **Desktop Only**, and **Hidden** modes. She peeks out with a gentle reminder when you drift for too long, and gives a nod when you stay focused.
-- **Readable reports & quick corrections**
+- **Readable reports & personal habits**
   - Generates standalone HTML daily reports at 22:00 (configurable), weekly summaries on Sundays, and monthly summaries at month-end.
-  - Click any segment to inspect window stats and zoom into its screenshot, or fix a misclassified block directly from the Fix dialog or report.
+  - Click any segment to inspect window stats and zoom into its screenshot. If something was misclassified, fix it in the panel ("纠错与习惯…") or right inside the report — check **Remember Rule** or **Exempt Alerts** to save it locally into your personal rules without modifying repository files.
 
 ---
 
@@ -200,19 +200,19 @@ python -m unittest discover -s tests -v
 - **Automatic screenshot cleanup**: Screenshots stay under `focuspet/data/shots/` and are deleted automatically after 7 days by default.
 - **Sensitive apps skipped**: Password managers and banking tools are never screenshotted or logged by title; titles matching sensitive words are masked to `<sensitive>`.
 - **Three privacy modes**: Choose between local-only, masked (default — crops out the taskbar before sending images), or metadata-only.
-- **Clean repository**: Databases, user configs, screenshots, and reports are excluded via `.gitignore`.
+- **Isolated personal rules**: Preferences you save from corrections live strictly in `focuspet/data/user_rules.yaml` (gitignored). Every user's rules stay independent, are never uploaded to GitHub, are never overwritten on `git pull`, and are never sent to any external endpoint.
+- **Clean repository**: Databases, user configs, personal rules, screenshots, and reports are excluded via `.gitignore`.
 
 ---
 
 <a id="roadmap"></a>
 ## Roadmap
 
-- [x] Background window tracking, customizable app rules & optional vision model support
+- [x] Background window tracking, default rules & local per-user personal rules UI (with alert exemptions)
 - [x] Goal-based nudges, Rest Mode & desktop pet companion
 - [x] Daily, weekly, and monthly local HTML time reports
 - [ ] Standalone installer/executable so no Python setup is required
 - [ ] Multi-month trend charts & annual summary report
-- [ ] Friendlier in-app UI for editing app classification rules
 
 ---
 

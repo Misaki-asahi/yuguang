@@ -1,7 +1,7 @@
 # 「余光」项目交接 Prompt
 
 > 用法：新会话开始时整段贴给模型（或让它先读这个文件）。最后一节写这次要做什么。
-> 更新于 2026-11-28（阶段 1–4 落地后同步）。
+> 更新于 2026-12-26（上线本地个人习惯规则隔离与双语文档改版后同步）。
 
 ---
 
@@ -13,7 +13,7 @@
 仓库    https://github.com/Misaki-asahi/yuguang   （main，公开）
 本地    E:\deepseek-data\workspaces\DeepSeekProjects\with席
 运行    python -m focuspet
-体量    焦点代码 5.5k 行 / 85 个跟踪文件 / 59 条分类规则
+体量    62 条默认规则 + 11 个 volatile 进程 + 本地个人规则 data/user_rules.yaml
 ```
 
 **不是**课程作业、不是比赛作品、不追求商业化。MVP 优先，砍冗余。
@@ -31,7 +31,8 @@
 | `build_doc.py` / `make_diagrams.py` | Markdown→docx 渲染 / 5 张示意图 | 可改 |
 | `大纲.docx` | 用户原始构想（11KB） | **只读，不要动** |
 | `focuspet/` | 全部代码（含 `label_server.py` 本地标注服务） | 可改 |
-| `focuspet/config/rules.yaml` | 59 条分类规则 + `volatile` 列表 | 最常改的文件 |
+| `focuspet/config/rules.yaml` | 62 条默认分类规则 + 11 个 `volatile` 列表 | 只放通用规则，不写个人习惯 |
+| `focuspet/data/user_rules.yaml` | 本机个人习惯与纠错规则（最高本地裁决权） | **gitignore，不上传不被 pull 覆盖** |
 | `tests/` | 标准库 `unittest` 单元测试套件（隔离真实库与网络） | 改代码同步更新 |
 | `focuspet/data/` | 运行时数据（db / shots / reports / logs / golden.json） | **gitignore，绝不提交** |
 | `config.yaml`（仓库根） | 用户本机覆盖配置 | **gitignore，绝不提交** |
@@ -98,8 +99,8 @@ focuspet/
 - SQLite WAL + 写失败落 jsonl + 启动回放
 
 ### 3.2 分类与金标评测
-- **59 条规则**（A 档，零成本），支持 `proc` / `proc_contains` / `parent_contains` / `title_contains` / `title_regex`
-- **视觉模型**（B 档）：OpenAI 兼容协议，图文交错时间锚点，`match_goal` 携带主导窗口标题，支持 `trust_vlm_volatile` 开关
+- **62 条默认规则 + 个人规则层 `data/user_rules.yaml`**（A 档，零成本），个人规则享有本地最高裁决权、自动迁移旧 `learned_*`、绝不写进任何 VLM Prompt
+- **视觉模型**（B 档）：OpenAI 兼容协议，图文交错时间锚点，`match_goal` 携带主导窗口标题，支持 `trust_vlm_volatile` 开关；个人规则锁定段自动跳过 VLM 重判
 - **volatile 机制**：内容不固定的应用每批交给模型看画面，并支持 `--eval-golden --with-vlm` 量化评估
 - **金标体系**：`--export-golden` 分层抽样导出，`--eval-golden [--save-baseline]` 离线对比基线；日报 HTML 内置本地标注面板直写 `golden.json`
 
@@ -111,7 +112,7 @@ focuspet/
 
 ### 3.4 界面与运维（含阶段 4 升级）
 - 托盘菜单、控制面板（快捷目标预设 / 小休开关 / 目标类型 / 今日概览 / 金标进度）、设置面板
-- 纠错弹窗支持查看今日全部段，改分类时同步写规则并沉淀进 `golden.json`；日报标注可选「同时修正账单分类」
+- 纠错弹窗（「纠错与习惯…」）含「今日时间段纠错」与「我的习惯规则」双页签（支持编辑关键词、免提醒 `exempt`、启停与删除）；日报校准区同步支持「记住规则 + 免提醒」并只影响本地判断
 - 桌宠：动作包 > 静态立绘 > 手画小熊，三级显示层级（top / desktop / hidden）
 - 心跳文件、看门狗、开机自启、截图保留策略清理
 - `--demo` 完全隔离（独立 db / 截图目录 / 报表），且**强制 rules_only 不出网**、不注入标注脚本

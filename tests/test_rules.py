@@ -3,6 +3,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from unittest.mock import patch
+
+from focuspet import config
 from focuspet.analyze import aggregate
 from focuspet.analyze.rules import RuleSet, UNKNOWN, describe
 
@@ -73,7 +76,9 @@ rules:
             self.assertEqual(describe(UNKNOWN.__class__("x", "life", 0.5, ""), "App.exe"), "App.exe 中操作")
 
     def test_real_rules_yaml_integrity_and_samples(self):
-        rs = RuleSet()
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(config, "USER_RULES_PATH", Path(tmp) / "absent_user_rules.yaml"):
+                rs = RuleSet()
         self.assertGreaterEqual(len(rs.rules), 40)
         for rule in rs.rules:
             then = rule["then"]
@@ -100,6 +105,63 @@ rules:
         self.assertEqual(rs.classify("msedge.exe", "天池新建帖子-天池技术圈 - Microsoft Edge").category, "shallow_work")
         self.assertTrue(rs.is_volatile("Gemini.exe"))
         self.assertTrue(rs.is_volatile("Qoder CN.exe"))
+
+    def test_user_rules_override_crud_and_legacy_migration(self):
+        yaml_default = """
+version: 1
+volatile:
+  - Antigravity.exe
+rules:
+  - id: video_site
+    when: {proc: [msedge.exe], title_contains: [bilibili]}
+    then: {category: entertainment, weight: 0.95, activity: 看视频}
+  - id: sensitive_title
+    when: {title_contains: [密码]}
+    then: {category: unknown, weight: 1.0, sensitive: true, activity: 敏感窗口}
+  - id: learned_20261201_1
+    note: 手动纠错：OldApp.exe
+    when: {proc: [OldApp.exe], title_contains: [手册]}
+    then: {category: learning, weight: 0.85, activity: 看手册}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            def_p = t / "rules.yaml"
+            usr_p = t / "user_rules.yaml"
+            def_p.write_text(yaml_default, encoding="utf-8")
+
+            rs = RuleSet(def_p, user_path=usr_p)
+            # 1) 旧 learned_* 自动迁移到 user_rules.yaml 且从默认表剔除
+            self.assertEqual(len(rs.rules), 2)
+            self.assertEqual(len(rs.list_user_rules()), 1)
+            self.assertNotIn("learned_20261201_1", def_p.read_text(encoding="utf-8"))
+            self.assertEqual(rs.classify("OldApp.exe", "手册第1页").category, "learning")
+
+            # 2) 个人规则压过默认 0.95 高权重规则，但压不过敏感脱敏底线
+            r1 = rs.upsert_user_rule("msedge.exe", "learning", keyword="bilibili", exempt=True)
+            self.assertIsNotNone(r1)
+            h_bili = rs.classify("msedge.exe", "Python教程 - bilibili")
+            self.assertEqual(h_bili.category, "learning")
+            self.assertTrue(h_bili.exempt)
+            self.assertEqual(h_bili.source, "user")
+
+            rs.upsert_user_rule("msedge.exe", "entertainment", keyword="")
+            h_sens = rs.classify("msedge.exe", "账号密码修改")
+            self.assertTrue(h_sens.sensitive)
+            self.assertEqual(h_sens.category, "unknown")
+
+            # 3) 带关键词规则优先于同进程整款软件规则；同条件覆盖不重复堆积
+            self.assertEqual(rs.classify("msedge.exe", "Python教程 - bilibili").category, "learning")
+            self.assertEqual(rs.classify("msedge.exe", "随便逛逛").category, "entertainment")
+            r1_dup = rs.upsert_user_rule("msedge.exe", "deep_work", keyword="bilibili", exempt=False)
+            self.assertEqual(r1_dup["id"], r1["id"])
+            self.assertEqual(rs.classify("msedge.exe", "Python教程 - bilibili").category, "deep_work")
+
+            # 4) update_user_rule 停用与 delete_user_rule 删除
+            rs.update_user_rule(r1["id"], enabled=False)
+            # 停用精确规则后，整款规则 entertainment 兜底
+            self.assertEqual(rs.classify("msedge.exe", "Python教程 - bilibili").category, "entertainment")
+            self.assertTrue(rs.delete_user_rule(r1["id"]))
+            self.assertFalse(rs.delete_user_rule("non-existent"))
 
 
 if __name__ == "__main__":

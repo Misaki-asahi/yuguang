@@ -50,7 +50,12 @@ def merge_segments(segments: list[dict], gap: int = 180, min_len: int = 60) -> l
 
     out: list[dict] = []
     for s in items:
-        if out and same_kind(out[-1], s) and s["start_ts"] - out[-1]["end_ts"] <= gap:
+        if (
+            out
+            and same_kind(out[-1], s)
+            and bool(out[-1].get("exempt")) == bool(s.get("exempt"))
+            and s["start_ts"] - out[-1]["end_ts"] <= gap
+        ):
             last = out[-1]
             d1, d2 = max(1, _dur(last)), max(1, _dur(s))
             c1 = float(last.get("confidence") or 0)

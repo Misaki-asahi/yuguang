@@ -318,8 +318,9 @@ class App:
         ]
         for t in self.threads:
             t.start()
-        log.info("余光已启动（%d 条规则，采集间隔 %ss）",
-                 len(self.rules.rules), self.cfg["capture"]["window_poll_sec"])
+        log.info("余光已启动（%d 条默认规则 + %d 条个人规则，采集间隔 %ss）",
+                 len(self.rules.rules), len(self.rules.user_rules),
+                 self.cfg["capture"]["window_poll_sec"])
 
     def stop(self) -> None:
         self._stop = True
@@ -363,7 +364,7 @@ def _cmd_unknown(store, days: int = 2) -> None:
     print(f"{'条数':>5} {'约分钟':>7}  进程 / 标题")
     for (proc, title), n in counter.most_common(20):
         print(f"{n:>5} {n * poll / 60:>7.0f}  {proc} | {title}")
-    print("\n挑一条加进 focuspet/config/rules.yaml，然后：")
+    print("\n可追加进本地个人规则 focuspet/data/user_rules.yaml（或共用 rules.yaml），然后：")
     print("  python -m focuspet --reclassify <日期>   # 让历史数据也用上新规则")
 
 
@@ -414,7 +415,7 @@ def _cmd_suggest_rules(store, days: int = 7) -> None:
         print(f"{g['n']:>4} {g['conf'] / g['n']:>6.2f}  "
               f"{g['proc']:<24} {g['category']}{head}")
 
-    print("\n确认无误的话，把下面这些追加到 focuspet/config/rules.yaml 的 rules: 下面：\n")
+    print("\n确认无误的话，可放进本地个人规则 focuspet/data/user_rules.yaml（或共用 rules.yaml）：\n")
     stamp = time.strftime("%Y%m%d")
     for i, g in enumerate(cands, 1):
         act = g["act"].most_common(1)[0][0] if g["act"] else "未识别"

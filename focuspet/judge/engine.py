@@ -127,6 +127,8 @@ class Judge:
 
     # ---------------------------------------------------------------- 细节
     def _exempt(self, block, now: int) -> bool:
+        if block.get("exempt"):
+            return True
         # 临时豁免：今天这个应用已被用户点过「我在做正事」
         today = time.strftime("%Y-%m-%d", time.localtime(now))
         exempt = self.store.kv_get(f"exempt:{today}", []) or []

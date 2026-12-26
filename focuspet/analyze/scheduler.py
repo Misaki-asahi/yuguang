@@ -109,13 +109,15 @@ class Scheduler:
 
         segs = self._rules_segments(samples)
         for s in segs:
-            s["source"] = "rules"
+            s["source"] = "user_rules" if s.get("user_locked") else "rules"
 
-        # 只把「规则认不出来」或「内容本来就不固定」的段交给模型：
-        # 同一个 agent/IDE 窗口里可能写代码、查资料、闲聊，规则给不了定论。
+        # 只把「规则认不出来」或「内容本来就不固定」且未被个人规则锁定的段交给模型：
+        # 同一个 agent/IDE 窗口里可能写代码、查资料、闲聊，但用户自定的个人习惯永远以本地优先。
         if self._vlm_allowed():
             targets = []
             for s in segs:
+                if s.get("user_locked"):
+                    continue
                 if s["category"] == "unknown":
                     targets.append(s)
                     continue
@@ -238,6 +240,9 @@ class Scheduler:
                 continue
             if best["category"] == b["category"]:
                 continue
+            proc, title, _ = self.store.dominant_window(b["start_ts"], b["end_ts"])
+            if proc and self.rules.classify(proc, title).source == "user":
+                continue
             # 不让模型把「工作/学习」降级成「生活/系统」：那两个类别信息量最低，
             # 模型看不清截图时就爱填它们，会把好好的工作段吃掉（实测踩过）
             if b["category"] in ("deep_work", "shallow_work", "learning") \
@@ -284,6 +289,8 @@ class Scheduler:
             if best["category"] == b["category"]:
                 continue
             proc, title, _ = self.store.dominant_window(b["start_ts"], b["end_ts"])
+            if proc and self.rules.classify(proc, title).source == "user":
+                continue
             self.store._exec(
                 "INSERT INTO rule_conflict(day, block_id, rule_cat, model_cat, proc, title,"
                 " confidence, ts) VALUES(?,?,?,?,?,?,?,?)",
@@ -356,7 +363,7 @@ class Scheduler:
         """
         filled: list[dict] = []
         for s in segs:
-            if not s.get("_target") and s["category"] != "unknown":
+            if s.get("user_locked") or (not s.get("_target") and s["category"] != "unknown"):
                 filled.append(s)
                 continue
             covered = sorted((m for m in out
@@ -444,14 +451,23 @@ class Scheduler:
                 continue
             if r["sensitive"] or (r["title"] or "") == "<sensitive>":
                 cat, act, conf = "unknown", "敏感窗口（不记录细节）", 1.0
+                is_exempt, is_user = False, False
                 evidence = "敏感窗口，只记录时间，不记录内容。"
             else:
                 hit = self.rules.classify(r["proc"], r["title"], _parent_of(r))
                 cat, act, conf = hit.category, describe(hit, r["proc"]), hit.weight
+                is_exempt = bool(hit.exempt)
+                is_user = (hit.source == "user")
+                src_txt = "个人规则" if is_user else f"规则 {hit.rule_id}"
                 evidence = (f"进程 {r['proc']}，窗口「{(r['title'] or '')[:40]}」，"
-                            f"命中规则 {hit.rule_id}（权重 {hit.weight:.2f}）")
+                            f"命中{src_txt}（权重 {hit.weight:.2f}）")
 
-            if cur and cur["category"] == cat:
+            if (
+                cur
+                and cur["category"] == cat
+                and bool(cur.get("exempt")) == is_exempt
+                and bool(cur.get("user_locked")) == is_user
+            ):
                 cur["end_ts"] = ts
                 cur["_conf_sum"] += conf
                 cur["_conf_n"] += 1
@@ -460,6 +476,7 @@ class Scheduler:
             cur = {"start_ts": ts, "end_ts": ts, "category": cat,
                    "activity": act, "on_task": self._on_task(cat, ts),
                    "confidence": conf, "_conf_sum": conf, "_conf_n": 1,
+                   "exempt": is_exempt, "user_locked": is_user,
                    "shot_ref": r["shot"], "evidence": evidence}
             if r["shot"]:
                 cur["shot_ref"] = r["shot"]
@@ -552,6 +569,7 @@ class Scheduler:
                  if int(last["start_ts"]) <= int(r["ts"]) <= int(last["end_ts"])
                  and r["proc"]]
         last["proc"] = max(set(procs), key=procs.count) if procs else ""
+        last["exempt"] = bool(last.get("exempt", False))
         return last
 
     # ---------------------------------------------------------------- 聚合

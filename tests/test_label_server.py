@@ -85,8 +85,10 @@ rules:
                     with self.assertRaises(ValueError):
                         golden.upsert_label(store, rs, day, st, et, "bad_cat", None, "", golden_path=gpath)
 
-                    # 批量导入导出文件
+                    # 批量导入导出文件（含勾选记住规则）
                     imp = t / "export.json"
+                    usr_p = t / "user_rules.yaml"
+                    rs_u = RuleSet(t / "rules.yaml", user_path=usr_p)
                     imp.write_text(json.dumps({
                         "day": day,
                         "items": [{
@@ -95,12 +97,19 @@ rules:
                             "end_ts": et,
                             "expected_category": "shallow_work",
                             "expected_on_task": True,
+                            "remember_rule": True,
+                            "rule_exempt": True,
                             "note": "导入",
+                            "meta": {"dominant_proc": "MyCustom.exe", "dominant_title": "审批单 - 工具"},
                         }],
                     }, ensure_ascii=False), encoding="utf-8")
-                    res_imp = golden.import_labels(store, rs, imp, golden_path=gpath)
+                    res_imp = golden.import_labels(store, rs_u, imp, golden_path=gpath)
                     self.assertEqual(res_imp["imported"], 1)
+                    self.assertEqual(res_imp["rules_saved"], 1)
                     self.assertEqual(res_imp["total_labeled"], 1)
+                    hit_imp = rs_u.classify("MyCustom.exe", "审批单 - 新窗口")
+                    self.assertEqual(hit_imp.category, "shallow_work")
+                    self.assertTrue(hit_imp.exempt)
                 finally:
                     store.close()
 
@@ -187,14 +196,24 @@ rules:
                     body_db = json.dumps({
                         "date": day, "start_ts": st, "end_ts": et,
                         "expected_category": "learning", "apply_to_db": True,
+                        "remember_rule": True, "rule_exempt": True,
+                        "meta": {"dominant_proc": "LearnBrowser.exe", "dominant_title": "系统课程 - 第1课"},
                     }).encode("utf-8")
+                    srv_rs = RuleSet(t / "rules.yaml", user_path=t / "srv_user_rules.yaml")
+                    srv.stop()
+                    srv = LabelServer(store, srv_rs, port=0, golden_path=gpath)
+                    self.assertTrue(srv.start())
+                    base = f"http://127.0.0.1:{srv.port}"
                     with urllib.request.urlopen(urllib.request.Request(
                         base + "/api/golden", data=body_db, method="POST",
                         headers={"Content-Type": "application/json"},
                     ), timeout=3) as resp:
                         r_yes = json.loads(resp.read().decode("utf-8"))
                         self.assertTrue(r_yes.get("db_updated"))
+                        self.assertTrue(r_yes.get("rule_saved"))
                     self.assertEqual(store.blocks(day)[0]["category"], "learning")
+                    self.assertEqual(srv_rs.classify("LearnBrowser.exe", "系统课程 - 第2课").category, "learning")
+                    self.assertTrue(srv_rs.classify("LearnBrowser.exe", "系统课程 - 第2课").exempt)
                 finally:
                     srv.stop()
                     store.close()
@@ -231,7 +250,9 @@ rules:
                     html_day = p_day.read_text(encoding="utf-8")
                     self.assertIn('<div class="lbl-box">', html_day)
                     self.assertIn("lblFixDb", html_day)
-                    self.assertIn("已标·深度工作", html_day)
+                    self.assertIn("已校准·深度工作", html_day)
+                    self.assertIn("记住规则", html_day)
+                    self.assertIn("免提醒", html_day)
                     self.assertIn("截图已按保留策略清理", html_day)
                     self.assertNotIn("<img src=", html_day)
                     self.assertIn("127.0.0.1:18923/api/golden", html_day)
@@ -256,7 +277,7 @@ rules:
                         "shot_ts": st + 30, "shot_proc": "Weixin.exe",
                     }])
                     p_mis = render.render_day(cfg, store, day, open_browser=False)
-                    self.assertIn("非本窗口截图，标注请以左侧文字为准", p_mis.read_text(encoding="utf-8"))
+                    self.assertIn("非本窗口截图，校准请以左侧文字为准", p_mis.read_text(encoding="utf-8"))
                 finally:
                     store.close()
 
@@ -267,30 +288,51 @@ rules:
 
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
-            rs = self._make_rules(t / "rules.yaml")
+            def_p = t / "rules.yaml"
+            usr_p = t / "user_rules.yaml"
+            rs = self._make_rules(def_p)
+            rs_user = RuleSet(def_p, user_path=usr_p)
+            before_default = def_p.read_text(encoding="utf-8")
             gpath = t / "golden.json"
             now = int(time.time())
             today = day_of(now)
             st, et = now - 600, now - 300
+            st_other, et_other = now - 1200, now - 900
 
             with patch.object(config, "PENDING_JSONL", t / "pending.jsonl"):
                 store = Store(t / "corr.db")
                 try:
                     store.bulk_insert_samples([
-                        (st + 10, "Unknown.exe", "MyDoc", None, None, 0, 0, 1),
+                        (st + 10, "Unknown.exe", "MyDoc - App", None, None, 0, 0, 1),
                     ])
-                    store.replace_blocks(today, [{
-                        "start_ts": st, "end_ts": et, "category": "unknown",
-                        "activity": "未识别", "on_task": None, "confidence": 0.3,
-                    }])
-                    bid = int(store.blocks(today)[0]["id"])
+                    store.replace_blocks(today, [
+                        {
+                            "start_ts": st_other, "end_ts": et_other, "category": "unknown",
+                            "activity": "未识别", "on_task": None, "confidence": 0.3,
+                        },
+                        {
+                            "start_ts": st, "end_ts": et, "category": "unknown",
+                            "activity": "未识别", "on_task": None, "confidence": 0.3,
+                        },
+                    ])
+                    blocks_now = store.blocks(today)
+                    bid_other = int(blocks_now[0]["id"])
+                    bid = int(blocks_now[1]["id"])
                     res = Corrections(store).apply(
-                        bid, "learning", make_rule=False, ruleset=rs,
-                        save_golden=True, golden_path=gpath,
+                        bid, "learning", make_rule=True, exempt=True, keyword="MyDoc",
+                        ruleset=rs_user, save_golden=True, golden_path=gpath,
                     )
                     self.assertEqual(res["new"], "learning")
+                    self.assertIsNotNone(res["rule"])
                     self.assertTrue(res["golden_id"].startswith("G"))
-                    self.assertEqual(store.blocks(today)[0]["category"], "learning")
+                    # 只改目标段，不回溯改写当天其他段，也不碰默认 rules.yaml
+                    after_blocks = {int(b["id"]): b["category"] for b in store.blocks(today)}
+                    self.assertEqual(after_blocks[bid], "learning")
+                    self.assertEqual(after_blocks[bid_other], "unknown")
+                    self.assertEqual(def_p.read_text(encoding="utf-8"), before_default)
+                    self.assertTrue(usr_p.exists())
+                    self.assertEqual(rs_user.classify("Unknown.exe", "MyDoc 第2节").category, "learning")
+                    self.assertTrue(rs_user.classify("Unknown.exe", "MyDoc 第2节").exempt)
                     dl = golden.day_labels(today, golden_path=gpath)
                     self.assertEqual(dl[f"{st}-{et}"]["expected_category"], "learning")
                 finally:

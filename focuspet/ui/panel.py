@@ -14,7 +14,6 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QFrame, QHBoxLayout,
                                QTimeEdit, QVBoxLayout, QWidget)
 
 from .. import autostart, config, goalkind
-from ..analyze import golden
 from ..analyze.aggregate import fmt_duration, metrics
 from ..capture.store import day_of
 from ..log import get
@@ -191,7 +190,7 @@ class ControlPanel(QWidget):
         self.btn_pause.clicked.connect(self._toggle_pause)
         b_settings = QPushButton("偏好设置…")
         b_settings.clicked.connect(self._open_settings)
-        b_fix = QPushButton("纠错与金标…")
+        b_fix = QPushButton("纠错与习惯…")
         b_fix.clicked.connect(self._open_fix)
         row2.addWidget(self.btn_pause, 1)
         row2.addWidget(b_settings, 1)
@@ -320,11 +319,9 @@ class ControlPanel(QWidget):
                 "" if m.get("goal_tracked")
                 else f"深度工作 {fmt_duration(m['deep_minutes'])} · "
             )
-            labeled_cnt, total_cnt = golden.stats_summary()
-            golden_txt = f" · 金标 {labeled_cnt}/{total_cnt}" if total_cnt else ""
             self.lbl_stats.setText(
                 f"{focus_note}消耗 {fmt_duration(m['consumption_minutes'])} · "
-                f"切换 {m['switches']} 次{golden_txt}"
+                f"切换 {m['switches']} 次"
             )
             self.btn_pause.setText("继续采集" if self.app.paused else "暂停采集")
             if not self.app.paused:

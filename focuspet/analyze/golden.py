@@ -1014,37 +1014,68 @@ def archive_existing_shots(golden_path: Path | str | None = None) -> dict:
         return {"checked": checked, "archived": archived}
 
 
+def _extract_keyword(title: str) -> str:
+    t = re.sub(r"\s*和另外\s*\d+\s*个页面", "", (title or "").strip())
+    for sep in (" - ", " · ", " — ", " | "):
+        if sep in t:
+            t = t.split(sep)[0].strip()
+            break
+    return t.strip()[:16]
+
+
 def import_labels(
     store,
     ruleset: RuleSet,
     import_path: Path | str,
     golden_path: Path | str | None = None,
 ) -> dict:
-    """从浏览器导出的 JSON 文件批量导入标注到 golden.json。"""
+    """从浏览器导出的 JSON 文件批量导入校准条目（含勾选的个人本地规则）。"""
     raw = json.loads(Path(import_path).read_text(encoding="utf-8"))
     entries = raw.get("items") if isinstance(raw, dict) else raw
     if not isinstance(entries, list):
         raise ValueError("导入文件格式错误：需要列表或包含 items 的对象")
 
     imported = 0
+    rules_saved = 0
     total_labeled = 0
     for e in entries:
         if not isinstance(e, dict):
             continue
+        date = str(e.get("date") or "")
+        st = int(e.get("start_ts") or 0)
+        et = int(e.get("end_ts") or 0)
+        exp_cat = str(e.get("expected_category") or "")
+        meta = e.get("meta") if isinstance(e.get("meta"), dict) else e
+
         res = upsert_label(
             store,
             ruleset,
-            date=str(e.get("date") or ""),
-            start_ts=int(e.get("start_ts") or 0),
-            end_ts=int(e.get("end_ts") or 0),
-            expected_category=str(e.get("expected_category") or ""),
+            date=date,
+            start_ts=st,
+            end_ts=et,
+            expected_category=exp_cat,
             expected_on_task=e.get("expected_on_task"),
             note=str(e.get("note") or ""),
             golden_path=golden_path,
-            meta=e.get("meta") if isinstance(e.get("meta"), dict) else e,
+            meta=meta,
         )
         total_labeled = res["labeled_total"]
         if res.get("id"):
             imported += 1
-    return {"imported": imported, "total_labeled": total_labeled}
+
+        if e.get("remember_rule") and exp_cat in VALID_CATEGORIES and ruleset is not None:
+            proc = str((meta or {}).get("dominant_proc") or "").strip()
+            title = str((meta or {}).get("dominant_title") or "").strip()
+            if (not proc or not title) and store is not None and st < et:
+                dp, dt, _ = store.dominant_window(st, et)
+                proc = proc or dp
+                title = title or dt
+            if proc:
+                raw_kw = e.get("rule_keyword")
+                kw = _extract_keyword(title) if raw_kw is None else str(raw_kw).strip()
+                if ruleset.upsert_user_rule(
+                    proc, exp_cat, keyword=kw, exempt=bool(e.get("rule_exempt", False))
+                ):
+                    rules_saved += 1
+    return {"imported": imported, "rules_saved": rules_saved, "total_labeled": total_labeled}
 
