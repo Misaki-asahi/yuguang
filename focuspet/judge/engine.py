@@ -87,20 +87,25 @@ class Judge:
             state = {"day": today}
 
         idle_gap = now - int(state.get("last", 0))
-        cap = int(self.j.get("l3_daily_cap", 5))
+        cap_l3 = int(self.j.get("l3_daily_cap", 5))
+        cap_l2 = int(self.j.get("l2_daily_cap", 12))
         if idle_gap >= cooldown or idle_gap > 300:
             # 新的一段离题（冷却已过，或中间断过 5 分钟以上——别让重启继承上一次的怒气）
             level = 1
         else:
             level = self._level(block, now, state)       # 同一段，最多升一级
-            if level >= 3 and int(state.get("l3_today", 0)) >= cap:
+            if level >= 3 and int(state.get("l3_today", 0)) >= cap_l3:
                 level = 2
+            if level == 2 and int(state.get("l2_today", 0)) >= cap_l2:
+                level = 1
             if level <= int(state.get("last_level", 1)):
                 return Verdict(0, "cooldown")
 
         # 7) 日上限兜底
-        if level >= 3 and int(state.get("l3_today", 0)) >= cap:
+        if level >= 3 and int(state.get("l3_today", 0)) >= cap_l3:
             level = 2
+        if level == 2 and int(state.get("l2_today", 0)) >= cap_l2:
+            level = 1
         if level <= 0:
             return QUIET
 
@@ -125,16 +130,67 @@ class Judge:
     def end_rest(self) -> None:
         self.store.kv_set("rest_until", 0)
 
+    # ---------------------------------------------------------------- 今日临时豁免
+    def exempt_today_entries(self, now: int | None = None) -> list:
+        today = time.strftime("%Y-%m-%d", time.localtime(int(now or time.time())))
+        raw = self.store.kv_get(f"exempt:{today}", []) or []
+        return list(raw) if isinstance(raw, list) else []
+
+    def add_today_exempt(self, proc: str, keyword: str = "",
+                         now: int | None = None) -> dict | None:
+        """为今天添加一条临时免打扰：独立软件按进程，浏览器/volatile 按进程+关键词。"""
+        proc_clean = (proc or "").strip()
+        if not proc_clean:
+            return None
+        kw_clean = (keyword or "").strip()[:24]
+        today = time.strftime("%Y-%m-%d", time.localtime(int(now or time.time())))
+        key = f"exempt:{today}"
+        items = self.exempt_today_entries(now)
+        label_txt = f"{proc_clean} · {kw_clean}" if kw_clean else proc_clean
+        entry = {"proc": proc_clean, "keyword": kw_clean, "label": label_txt}
+        for existing in items:
+            if isinstance(existing, dict):
+                if (existing.get("proc") or "").lower() == proc_clean.lower() \
+                        and (existing.get("keyword") or "").lower() == kw_clean.lower():
+                    return existing
+            elif isinstance(existing, str) and not kw_clean \
+                    and existing.lower() == proc_clean.lower():
+                return entry
+        items.append(entry)
+        self.store.kv_set(key, items)
+        return entry
+
+    def clear_today_exempt(self, now: int | None = None) -> int:
+        today = time.strftime("%Y-%m-%d", time.localtime(int(now or time.time())))
+        key = f"exempt:{today}"
+        items = self.exempt_today_entries(now)
+        self.store.kv_set(key, [])
+        return len(items)
+
     # ---------------------------------------------------------------- 细节
     def _exempt(self, block, now: int) -> bool:
         if block.get("exempt"):
             return True
-        # 临时豁免：今天这个应用已被用户点过「我在做正事」
-        today = time.strftime("%Y-%m-%d", time.localtime(now))
-        exempt = self.store.kv_get(f"exempt:{today}", []) or []
+        # 临时豁免：今天这个应用（或浏览器特定标题）已被用户点过「我在做正事」
+        exempt = self.exempt_today_entries(now)
         proc = (block.get("proc") or "").lower()
+        title = (block.get("title") or "").lower()
         words = (block.get("activity") or "").lower()
-        return any(e.lower() in (proc + " " + words) for e in exempt)
+        hay = f"{proc} {title} {words}"
+        for e in exempt:
+            if isinstance(e, dict):
+                ep = (e.get("proc") or "").strip().lower()
+                ek = (e.get("keyword") or "").strip().lower()
+                if not ep:
+                    continue
+                if ep != proc and ep not in proc:
+                    continue
+                if not ek or ek in title or ek in words:
+                    return True
+            elif isinstance(e, str) and e.strip():
+                if e.strip().lower() in hay:
+                    return True
+        return False
 
     def _level(self, block, now: int, state: dict) -> int:
         """升级：L1 先响，2 分钟仍离题到 L2，3 分钟到 L3（3.5）。"""
@@ -167,7 +223,9 @@ class Judge:
         else:
             state.setdefault("first_ts", now)
             state["last_level"] = max(int(state.get("last_level", 0)), verdict.level)
-        if verdict.level >= 3:
+        if verdict.level == 2:
+            state["l2_today"] = int(state.get("l2_today", 0)) + 1
+        elif verdict.level >= 3:
             state["l3_today"] = int(state.get("l3_today", 0)) + 1
         self.store.kv_set(key, state)
         self.store.add_intervention(verdict.level, verdict.rule_id, verdict.reason)

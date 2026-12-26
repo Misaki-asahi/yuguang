@@ -397,6 +397,30 @@ class Store:
                 "SELECT * FROM block WHERE date = ? ORDER BY start_ts", (day,)
             ))
 
+    def block_by_id(self, block_id: int) -> sqlite3.Row | None:
+        with self._lock:
+            return self.conn.execute(
+                "SELECT * FROM block WHERE id = ? LIMIT 1", (int(block_id),)
+            ).fetchone()
+
+    def recent_days(self, limit: int = 7) -> list[str]:
+        """返回最近有时间块记录的日期列表（降序）。"""
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT DISTINCT date FROM block ORDER BY date DESC LIMIT ?",
+                (max(1, int(limit)),),
+            ).fetchall()
+        return [str(r["date"]) for r in rows if r["date"]]
+
+    def latest_sample(self, max_age_sec: int = 600) -> sqlite3.Row | None:
+        """返回最近一条采样记录（超出 max_age_sec 视为过期返回 None）。"""
+        since = int(time.time()) - max(30, int(max_age_sec))
+        with self._lock:
+            return self.conn.execute(
+                "SELECT * FROM sample WHERE ts >= ? ORDER BY ts DESC, id DESC LIMIT 1",
+                (since,),
+            ).fetchone()
+
     def set_block_category(self, block_id: int, category: str) -> None:
         """改一个时间块的分类（同时把它覆盖的 analysis 行一起改，否则下次 rebuild 会抹掉）。"""
         with self._lock:
@@ -450,13 +474,28 @@ class Store:
             self.conn.commit()
             return cur.lastrowid
 
-    def last_goal_before(self, day: str) -> str:
-        """今天之前最近一次声明过的目标，用于「沿用上次」。"""
+    def last_goal_detail_before(self, day: str) -> tuple[str, str]:
+        """今天之前最近一次声明过的 (目标文字, 类型)，用于「沿用上次」。"""
         with self._lock:
             row = self.conn.execute(
-                "SELECT text FROM goal WHERE date < ? ORDER BY id DESC LIMIT 1",
+                "SELECT text, kind FROM goal WHERE date < ? ORDER BY id DESC LIMIT 1",
                 (day,)).fetchone()
-        return row["text"] if row else ""
+        if not row:
+            return "", "auto"
+        return str(row["text"] or ""), str(row["kind"] or "auto")
+
+    def last_goal_before(self, day: str) -> str:
+        """今天之前最近一次声明过的目标，用于「沿用上次」。"""
+        text, _ = self.last_goal_detail_before(day)
+        return text
+
+    def update_active_goal_kind(self, kind: str, ts: int | None = None) -> bool:
+        """直接修改当前生效目标的类型（不重建目标记录）。"""
+        goal = self.active_goal(ts)
+        if goal is None:
+            return False
+        self._exec("UPDATE goal SET kind=? WHERE id=?", (kind or "auto", int(goal["id"])))
+        return True
 
     def goal_of_day(self, day: str) -> sqlite3.Row | None:
         """当天最后声明的那条目标（不管几点声明）——目标语义匹配用它。"""

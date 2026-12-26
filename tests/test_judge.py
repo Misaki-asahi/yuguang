@@ -322,6 +322,83 @@ rules:
                 finally:
                     store.close()
 
+    def test_l2_daily_cap_and_structured_today_exempt(self):
+        from focuspet.main import App
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            rules_p = t / "rules.yaml"
+            rules_p.write_text(
+                """
+version: 1
+volatile:
+  - msedge.exe
+rules:
+  - id: r_vid
+    when: {proc: [msedge.exe], title_contains: [视频]}
+    then: {category: entertainment, weight: 0.9, activity: 看视频}
+  - id: r_game
+    when: {proc: [SoloGame.exe]}
+    then: {category: entertainment, weight: 0.9, activity: 玩游戏}
+""",
+                encoding="utf-8",
+            )
+            cfg = copy.deepcopy(config.DEFAULTS)
+            cfg["judge"]["l2_daily_cap"] = 1
+            with (
+                patch.object(config, "DB_PATH", t / "cap.db"),
+                patch.object(config, "PENDING_JSONL", t / "pending.jsonl"),
+                patch.object(config, "RULES_PATH", rules_p),
+                patch.object(config, "USER_RULES_PATH", t / "user_rules.yaml"),
+            ):
+                app = App(cfg, ui=False)
+                try:
+                    now = _ts(16, 10)
+                    today = datetime.fromtimestamp(now).strftime("%Y-%m-%d")
+                    app.store.set_goal("写文档", ts=_ts(16, 0), kind="work")
+
+                    blk_course = {
+                        "id": 1, "start_ts": _ts(16, 5), "end_ts": now,
+                        "category": "entertainment", "activity": "看视频",
+                        "proc": "msedge.exe", "title": "公开课教程 - 视频", "confidence": 0.9,
+                    }
+                    blk_fun = dict(blk_course, title="搞笑短视频 - 视频")
+
+                    # 1) 浏览器/volatile 按「进程+标题关键词」精细豁免：只放行公开课，不放行短视频
+                    app.intervener.last_alert_target = {
+                        "proc": "msedge.exe", "title": "公开课教程 - 视频", "ts": now - 10
+                    }
+                    target = app.resolve_exempt_target(now)
+                    self.assertIsNotNone(target)
+                    self.assertEqual(target[0], "msedge.exe")
+                    self.assertEqual(target[1], "公开课教程")
+
+                    entry = app.exempt_current_today(now)
+                    self.assertIsNotNone(entry)
+                    self.assertEqual(app.judge.evaluate(blk_course, now).reason, "exempt")
+                    self.assertEqual(app.judge.evaluate(blk_fun, now).level, 1)
+
+                    # 清除今日豁免后立刻恢复提醒
+                    self.assertEqual(app.clear_today_exempt(now), 1)
+                    self.assertEqual(app.judge.evaluate(blk_course, now).level, 1)
+
+                    # 2) 独立软件豁免整进程（无关键词）
+                    app.intervener.last_alert_target = {
+                        "proc": "SoloGame.exe", "title": "关卡 1", "ts": now - 5
+                    }
+                    t_game = app.resolve_exempt_target(now)
+                    self.assertEqual(t_game[0], "SoloGame.exe")
+                    self.assertEqual(t_game[1], "")
+
+                    # 3) l2_daily_cap 达到上限后，同段离题不再从 L1 升 L2
+                    app.store.kv_set(
+                        "cooldown:entertainment",
+                        {"day": today, "first_ts": now - 130, "last": now - 130, "last_level": 1, "l2_today": 1},
+                    )
+                    self.assertEqual(app.judge.evaluate(blk_fun, now).level, 0)
+                finally:
+                    app.store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

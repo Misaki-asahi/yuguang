@@ -41,7 +41,11 @@ def detach_shot_refs(day: str) -> int:
         text = report.read_text(encoding="utf-8")
     except OSError:
         return 0
-    pattern = re.compile(r'<img src="\.\./shots/' + re.escape(day) + r'/[^"]*"[^>]*>')
+    pattern = re.compile(
+        r'<img src="\.\./shots/' + re.escape(day) + r'/[^"]*"[^>]*>'
+        r'(?:\s*<p\b[^>]*class="shot-cap"[^>]*>.*?</p>|\s*<p style="margin-top:6px[^"]*">.*?</p>)?',
+        re.S,
+    )
     new, n = pattern.subn('<div class="none">截图已按保留策略清理</div>', text)
     if n:
         tmp = report.with_suffix(".html.tmp")

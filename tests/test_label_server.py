@@ -335,7 +335,91 @@ rules:
                     self.assertTrue(rs_user.classify("Unknown.exe", "MyDoc 第2节").exempt)
                     dl = golden.day_labels(today, golden_path=gpath)
                     self.assertEqual(dl[f"{st}-{et}"]["expected_category"], "learning")
+
+                    # 历史日期纠错也应直接支持
+                    yday = "2026-11-18"
+                    yst, yet = _ts(9, 0) - 86400, _ts(9, 30) - 86400
+                    store.replace_blocks(yday, [{
+                        "start_ts": yst, "end_ts": yet, "category": "unknown",
+                        "activity": "未识别", "on_task": None, "confidence": 0.3,
+                    }])
+                    ybid = int(store.blocks(yday)[0]["id"])
+                    yres = Corrections(store).apply(
+                        ybid, "shallow_work", make_rule=False, save_golden=False, day=yday
+                    )
+                    self.assertEqual(yres["new"], "shallow_work")
+                    self.assertEqual(store.blocks(yday)[0]["category"], "shallow_work")
                 finally:
+                    store.close()
+
+    def test_rerender_endpoint_nav_filter_and_shot_detach(self):
+        from focuspet import maintenance
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            rs = self._make_rules(t / "rules.yaml")
+            reports_dir = t / "reports"
+            data_dir = t / "data"
+            reports_dir.mkdir(parents=True, exist_ok=True)
+            data_dir.mkdir(parents=True, exist_ok=True)
+            cfg = copy.deepcopy(config.DEFAULTS)
+            day = "2026-11-20"
+            prev_day = "2026-11-19"
+            st, et = _ts(10, 0), _ts(10, 40)
+
+            with (
+                patch.object(config, "PENDING_JSONL", t / "pending.jsonl"),
+                patch.object(config, "REPORTS", reports_dir),
+                patch.object(config, "DATA", data_dir),
+                patch.object(config, "GOLDEN_PATH", t / "golden.json"),
+            ):
+                (reports_dir / f"{prev_day}.html").write_text("prev", encoding="utf-8")
+                (reports_dir / "weekly-2026-W47.html").write_text("wk", encoding="utf-8")
+                shot_file = data_dir / "shots" / day / "s1.jpg"
+                shot_file.parent.mkdir(parents=True, exist_ok=True)
+                shot_file.write_bytes(b"jpg")
+
+                store = Store(t / "rr.db")
+                srv = LabelServer(store, rs, port=0, golden_path=t / "golden.json", cfg=cfg)
+                self.assertTrue(srv.start())
+                try:
+                    store.set_goal("写文档", ts=_ts(9, 50), kind="work")
+                    store.replace_blocks(day, [{
+                        "start_ts": st, "end_ts": et, "category": "entertainment",
+                        "activity": "看视频", "on_task": 0, "confidence": 0.9,
+                        "shot_ref": f"shots/{day}/s1.jpg", "shot_ts": st + 60, "shot_proc": "msedge.exe",
+                    }])
+                    p0 = render.render_day(cfg, store, day, open_browser=False)
+                    h0 = p0.read_text(encoding="utf-8")
+                    self.assertIn("filterBar", h0)
+                    self.assertIn('id="lblFixDb" checked', h0)
+                    self.assertIn("lblRerenderBtn", h0)
+                    self.assertIn("lbl-kw", h0)
+                    self.assertIn("最长专注", h0)
+                    self.assertNotIn("恢复力", h0)
+                    self.assertIn(f'href="{prev_day}.html"', h0)
+                    self.assertIn('href="weekly-2026-W47.html"', h0)
+
+                    # 清理截图引用时同步清掉紧跟的 shot-cap 图注
+                    self.assertEqual(maintenance.detach_shot_refs(day), 1)
+                    h_det = p0.read_text(encoding="utf-8")
+                    self.assertNotIn("<img src=", h_det)
+                    self.assertNotIn('class="shot-cap"', h_det)
+
+                    # 改完分类后调用 POST /api/rerender 重渲染汇总
+                    store.set_block_category(int(store.blocks(day)[0]["id"]), "deep_work")
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{srv.port}/api/rerender",
+                        data=json.dumps({"day": day}).encode("utf-8"),
+                        method="POST",
+                        headers={"Content-Type": "application/json"},
+                    )
+                    with urllib.request.urlopen(req, timeout=3) as resp:
+                        res = json.loads(resp.read().decode("utf-8"))
+                        self.assertTrue(res["ok"])
+                    self.assertIn("深度工作", p0.read_text(encoding="utf-8"))
+                finally:
+                    srv.stop()
                     store.close()
 
 

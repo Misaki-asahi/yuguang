@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+from . import config
 from .analyze import golden
 from .analyze.rules import RuleSet
 from .log import get
@@ -15,6 +17,7 @@ from .log import get
 log = get("label_srv")
 
 MAX_BODY_BYTES = 1024 * 1024
+_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 def _maybe_apply_db(store, date: str, start_ts: int, end_ts: int, cat: str) -> bool:
@@ -62,7 +65,8 @@ def _maybe_save_user_rule(
     )
 
 
-def _make_handler(store, ruleset: RuleSet, golden_path: Path | str | None):
+def _make_handler(store, ruleset: RuleSet, golden_path: Path | str | None,
+                  cfg: dict | None = None):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args) -> None:
             log.debug("label_http: " + format, *args)
@@ -113,7 +117,7 @@ def _make_handler(store, ruleset: RuleSet, golden_path: Path | str | None):
 
         def do_POST(self) -> None:
             parsed = urlparse(self.path)
-            if parsed.path != "/api/golden":
+            if parsed.path not in ("/api/golden", "/api/rerender"):
                 self._send_json(404, {"ok": False, "error": "not found"})
                 return
             try:
@@ -132,6 +136,21 @@ def _make_handler(store, ruleset: RuleSet, golden_path: Path | str | None):
 
             if not isinstance(data, dict):
                 self._send_json(400, {"ok": False, "error": "请求体必须是 JSON 对象"})
+                return
+
+            if parsed.path == "/api/rerender":
+                day = str(data.get("day") or "").strip()
+                if not _DAY_RE.match(day):
+                    self._send_json(400, {"ok": False, "error": "缺少或非法的 day 参数"})
+                    return
+                try:
+                    from .report.render import render_day
+                    use_cfg = cfg if cfg is not None else config.load()
+                    out = render_day(use_cfg, store, day, open_browser=False)
+                    self._send_json(200, {"ok": True, "day": day, "path": out.name})
+                except Exception as exc:
+                    log.exception("重渲染日报失败：%s", exc)
+                    self._send_json(500, {"ok": False, "error": "重渲染失败"})
                 return
 
             try:
@@ -228,11 +247,13 @@ class LabelServer:
         ruleset: RuleSet | None = None,
         port: int = 18923,
         golden_path: Path | str | None = None,
+        cfg: dict | None = None,
     ):
         self.store = store
         self.ruleset = ruleset or RuleSet()
         self.port = int(port)
         self.golden_path = golden_path
+        self.cfg = cfg
         self._srv: _LocalHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -240,7 +261,7 @@ class LabelServer:
         if self._srv is not None:
             return True
         try:
-            handler = _make_handler(self.store, self.ruleset, self.golden_path)
+            handler = _make_handler(self.store, self.ruleset, self.golden_path, cfg=self.cfg)
             self._srv = _LocalHTTPServer(("127.0.0.1", self.port), handler)
             self.port = int(self._srv.server_address[1])
         except OSError as exc:

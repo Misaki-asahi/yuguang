@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""设置面板（设计方案 7 节：只有四个界面，配置项控制在 20 项内）。"""
+"""偏好设置面板（配置项严控在 20 项内，保存后热更新运行态组件）。"""
 from __future__ import annotations
 
 import os
@@ -21,27 +21,28 @@ PRIVACY = [("masked", "脱敏上云（裁掉任务栏后发给「你配置的」
 
 
 def _network_state(cfg: dict, mode: str) -> str:
-    """把「到底联不联网」说清楚——这一栏最容易让人误会。"""
+    """把「到底联不联网」说清楚。"""
     if mode == "meta_only":
-        return "当前：绝不截图；只把窗口标题发给模型（若未配置模型则完全不联网）"
+        return "当前：绝不截图；只把窗口标题发给模型（未配置模型则完全不联网）"
     if mode == "local":
-        return "当前：截图只在本地；只有配置了本地模型地址才会连本机"
+        return "当前：截图只在本地；仅配置了本地模型地址时连接本机"
     if not vlm.enabled(cfg):
-        return "当前：不联网 —— 还没配置视觉模型，截图和标题都只留在本机"
+        return "当前：不联网 —— 未配置视觉模型，截图和标题只留在本机"
     endpoint = cfg["analyze"].get("endpoint") or ""
     model = cfg["analyze"].get("model") or ""
-    return f"当前：会发送到 {endpoint}（{model}）——裁掉任务栏后的截图 + 窗口标题"
+    return f"当前：会发送到 {endpoint}（{model}）—— 裁掉任务栏后的截图 + 窗口标题"
 
 
 class SettingsDialog(QDialog):
-    def __init__(self, cfg: dict, parent=None):
+    def __init__(self, cfg: dict, parent=None, app=None):
         super().__init__(parent)
         self.cfg = cfg
+        self.app = app
         self.setWindowTitle("余光 · 偏好设置")
         self.setStyleSheet(APP_STYLE)
         self.setMinimumWidth(540)
 
-        privacy_box = QGroupBox("隐私与分析模型")
+        privacy_box = QGroupBox("隐私与分析")
         form = QFormLayout(privacy_box)
         form.setSpacing(10)
 
@@ -65,9 +66,13 @@ class SettingsDialog(QDialog):
         self.interval.setValue(int(cfg["capture"].get("shot_interval_sec", 600)))
         form.addRow("截图间隔", self.interval)
 
-        self.on_change = QCheckBox("切换窗口时补一张（会突破上面的间隔）")
+        self.on_change = QCheckBox("切换窗口时补拍一张（会突破上面的间隔）")
         self.on_change.setChecked(bool(cfg["capture"].get("shot_on_window_change", False)))
         form.addRow("", self.on_change)
+
+        self.shot_fullscreen = QCheckBox("全屏窗口也截图（游戏或全屏视频，黑屏自动跳过）")
+        self.shot_fullscreen.setChecked(bool(cfg["capture"].get("shot_fullscreen", False)))
+        form.addRow("", self.shot_fullscreen)
 
         self.batch = QComboBox()
         for m in (5, 10, 15, 30):
@@ -83,7 +88,8 @@ class SettingsDialog(QDialog):
         self.budget.setValue(float(cfg["analyze"].get("daily_budget_cny", 2.0)))
         form.addRow("每日预算", self.budget)
 
-        judge_box = QGroupBox("离题判定")
+        # ---------------------------------------------------------- 提醒与桌宠
+        judge_box = QGroupBox("提醒与桌宠")
         jform = QFormLayout(judge_box)
         jform.setSpacing(10)
 
@@ -99,6 +105,16 @@ class SettingsDialog(QDialog):
         self.cooldown.setValue(int(cfg["judge"].get("cooldown_minutes", 10)))
         jform.addRow("提醒冷却", self.cooldown)
 
+        self.rest_minutes = QSpinBox()
+        self.rest_minutes.setRange(5, 60)
+        self.rest_minutes.setSingleStep(5)
+        self.rest_minutes.setSuffix(" 分钟")
+        self.rest_minutes.setValue(int(cfg["judge"].get("rest_minutes", 10)))
+        jform.addRow("默认小休时长", self.rest_minutes)
+
+        self.pet_wander = QCheckBox("允许桌宠在屏幕上自由踱步")
+        self.pet_wander.setChecked(bool(cfg["ui"].get("pet_wander", False)))
+        jform.addRow("", self.pet_wander)
 
         # ---------------------------------------------------------- 数据与缓存
         data_box = QGroupBox("数据与缓存")
@@ -132,7 +148,7 @@ class SettingsDialog(QDialog):
             row.addWidget(b)
         dform.addRow(row)
 
-        hint = QLabel("改完点「保存」生效；配置文件在 focuspet/config.yaml。")
+        hint = QLabel("点击「保存」后立即生效；配置文件位于 focuspet/config.yaml。")
         hint.setObjectName("hint")
 
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
@@ -170,7 +186,7 @@ class SettingsDialog(QDialog):
             QMessageBox.warning(self, "打不开", f"{target}\n{exc}")
 
     def _open_workspace(self) -> None:
-        root = Path(config.ROOT).parent           # 含 focuspet/ 的那一层
+        root = Path(config.ROOT).parent
         try:
             os.startfile(str(root))
         except Exception as exc:
@@ -178,8 +194,9 @@ class SettingsDialog(QDialog):
 
     def _cleanup_now(self) -> None:
         self._sync_retention()
+        store = getattr(self.app, "store", None) if self.app is not None else None
         try:
-            res = maintenance.clean_all(self.cfg)
+            res = maintenance.clean_all(self.cfg, store=store)
         except Exception as exc:
             QMessageBox.warning(self, "清理失败", str(exc))
             return
@@ -200,9 +217,15 @@ class SettingsDialog(QDialog):
         self.cfg["privacy"]["mode"] = self.privacy.currentData()
         self.cfg["capture"]["shot_interval_sec"] = self.interval.value()
         self.cfg["capture"]["shot_on_window_change"] = self.on_change.isChecked()
+        self.cfg["capture"]["shot_fullscreen"] = self.shot_fullscreen.isChecked()
         self.cfg["analyze"]["batch_minutes"] = self.batch.currentData()
         self.cfg["judge"]["off_task_minutes"] = self.off_task.value()
         self.cfg["judge"]["cooldown_minutes"] = self.cooldown.value()
+        self.cfg["judge"]["rest_minutes"] = self.rest_minutes.value()
+        self.cfg["ui"]["pet_wander"] = self.pet_wander.isChecked()
         self.cfg["analyze"]["daily_budget_cny"] = self.budget.value()
         self._sync_retention()
         config.save(self.cfg)
+        apply_fn = getattr(self.app, "apply_runtime_settings", None) if self.app is not None else None
+        if callable(apply_fn):
+            apply_fn()

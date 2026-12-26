@@ -302,6 +302,78 @@ class App:
         except Exception as exc:
             log.warning("清理失败（不影响采集）：%s", exc)
 
+    def apply_runtime_settings(self) -> None:
+        """偏好设置保存后立即同步给运行中的调度器与桌宠。"""
+        self.scheduler.reload_config()
+        pet = getattr(self, "pet", None)
+        if pet is not None and hasattr(pet, "set_wander"):
+            pet.set_wander(bool(self.cfg["ui"].get("pet_wander", False)))
+
+    def resolve_exempt_target(self, now: int | None = None) -> tuple[str, str, str] | None:
+        """解析「我在做正事（今日免打扰）」的目标 (proc, keyword, label)。
+
+        优先锁定最近 10 分钟内触发提醒的窗口，避免右键点桌宠时抓到桌宠自身；
+        独立软件按整进程豁免，浏览器 / volatile 进程按「进程 + 标题关键词」豁免。
+        """
+        from .judge.learn import _rule_keyword
+
+        now_ts = int(now or time.time())
+        browsers = {"chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "arc.exe"}
+        self_procs = {"python.exe", "pythonw.exe"}
+
+        proc, title = "", ""
+        last_alert = getattr(self.intervener, "last_alert_target", None)
+        if isinstance(last_alert, dict) and last_alert.get("proc") \
+                and now_ts - int(last_alert.get("ts") or 0) <= 600:
+            proc = str(last_alert.get("proc") or "").strip()
+            title = str(last_alert.get("title") or "").strip()
+
+        if not proc:
+            row = self.store.latest_sample(max_age_sec=600)
+            if row is not None and not row["idle"] and not row["sensitive"]:
+                cand = (row["proc"] or "").strip()
+                if cand and cand.lower() not in self_procs:
+                    proc = cand
+                    title = (row["title"] or "").strip()
+
+        if not proc:
+            return None
+
+        need_kw = self.rules.is_volatile(proc) or proc.lower() in browsers
+        kw = _rule_keyword(title) if (need_kw and title) else ""
+        label_txt = f"{proc} · {kw}" if kw else proc
+        return proc, kw, label_txt
+
+    def exempt_current_today(self, now: int | None = None) -> dict | None:
+        target = self.resolve_exempt_target(now)
+        if not target:
+            return None
+        proc, kw, _ = target
+        return self.judge.add_today_exempt(proc, keyword=kw, now=now)
+
+    def clear_today_exempt(self, now: int | None = None) -> int:
+        return self.judge.clear_today_exempt(now)
+
+    def current_activity_summary(self) -> str:
+        """控制面板底部单行实时状态：最近采集到的窗口与当前规则归类。"""
+        from .analyze.aggregate import label as cat_label
+
+        if self.paused:
+            return "当前：已暂停采集"
+        row = self.store.latest_sample(max_age_sec=180)
+        if row is None:
+            return "当前：等待首次采集…"
+        if row["idle"]:
+            return "当前：空闲（未操作）"
+        if row["sensitive"] or (row["title"] or "") == "<sensitive>":
+            return "当前：敏感窗口（不记录细节）"
+        proc = (row["proc"] or "").strip()
+        if not proc:
+            return "当前：等待前台窗口…"
+        parent = row["parent"] if "parent" in row.keys() else ""
+        hit = self.rules.classify(proc, row["title"] or "", parent or "")
+        return f"当前：{proc} · {cat_label(hit.category)}"
+
     # ---------------------------------------------------------------- 启停
     def start(self) -> None:
         import threading
@@ -309,7 +381,7 @@ class App:
 
         self.maintenance()
         port = int(self.cfg.get("report", {}).get("label_port", 18923))
-        self.label_server = LabelServer(self.store, self.rules, port=port)
+        self.label_server = LabelServer(self.store, self.rules, port=port, cfg=self.cfg)
         self.label_server.start()
         self.threads = [
             threading.Thread(target=self.capture_loop, name="capture", daemon=True),
@@ -642,7 +714,7 @@ def main(argv: list[str] | None = None) -> int:
         from .label_server import LabelServer
         store = Store()
         port = int(cfg.get("report", {}).get("label_port", 18923))
-        srv = LabelServer(store, RuleSet(), port=port)
+        srv = LabelServer(store, RuleSet(), port=port, cfg=cfg)
         if not srv.start():
             store.close()
             return 1

@@ -175,16 +175,38 @@ def suggestion(data: dict) -> str:
 # ------------------------------------------------------------------ 渲染
 def _cards(data: dict, kind: str) -> str:
     per_day = aggregate.fmt_duration(data["daily_focus"])
+    cons_cls = "is-consume" if data["consumption"] > 0 else ""
     items = [
-        (aggregate.fmt_duration(data["focus"]), "总专注", f"日均 {per_day}"),
-        (aggregate.fmt_duration(data["consumption"]), "总消耗", "娱乐 + 无目的浏览"),
-        (f"{data['ratio'] * 100:.0f}%", "有效比", "生产性 ÷ 在电脑前"),
-        (f"{data['switches']} 次", "切换", f"日均 {data['switches'] / max(1, data['active_days']):.0f} 次"),
-        (f"{data['active_days']} 天", "有记录", f"共 {data['elapsed_days']} 天"),
+        ("is-focus", aggregate.fmt_duration(data["focus"]), "总专注", f"日均 {per_day}"),
+        (cons_cls, aggregate.fmt_duration(data["consumption"]), "总消耗", "娱乐 + 无目的浏览"),
+        ("", f"{data['ratio'] * 100:.0f}%", "有效比", "生产性 ÷ 在电脑前"),
+        ("", f"{data['switches']} 次", "切换次数", f"日均 {data['switches'] / max(1, data['active_days']):.0f} 次"),
+        ("", f"{data['active_days']} 天", "有记录", f"共 {data['elapsed_days']} 天"),
     ]
     return "\n".join(
-        f'<div class="card"><b>{_esc(v)}</b><span>{_esc(k)}</span>'
-        f'<small>{_esc(s)}</small></div>' for v, k, s in items)
+        f'<div class="metric{" " + cls if cls else ""}"><b>{_esc(v)}</b><span>{_esc(k)}</span>'
+        f'<small>{_esc(s)}</small></div>' for cls, v, k, s in items)
+
+
+def _period_nav_links(kind: str, current_key: str, today: date) -> str:
+    """静态相对路径跨周期导航（仅对已存在的周报/月报生成链接）。"""
+    reports_dir = Path(config.REPORTS)
+    if not reports_dir.exists():
+        return '<span class="tag-static">余光 · 本地汇总</span>'
+    prefix = "weekly-" if kind == "weekly" else "monthly-"
+    files = sorted(p.stem[len(prefix):] for p in reports_dir.glob(f"{prefix}*.html"))
+    prev_k = next((k for k in reversed(files) if k < current_key), None)
+    next_k = next((k for k in files if k > current_key), None)
+    links = []
+    if prev_k:
+        links.append(f'<a href="{prefix}{_esc(prev_k)}.html">← {"上一周" if kind == "weekly" else "上个月"}</a>')
+    if next_k:
+        links.append(f'<a href="{prefix}{_esc(next_k)}.html">{"下一周" if kind == "weekly" else "下个月"} →</a>')
+    if kind == "weekly":
+        mk = month_key(today)
+        if (reports_dir / f"monthly-{mk}.html").exists():
+            links.append(f'<a href="monthly-{_esc(mk)}.html">本月汇总</a>')
+    return "".join(links) if links else '<span class="tag-static">余光 · 本地汇总</span>'
 
 
 def _chart(data: dict, kind: str) -> str:
@@ -285,11 +307,13 @@ def render_period(cfg: dict, store, kind: str = "weekly", today: date | None = N
         best_text += (f' 消耗最多的是 {worst["date"].strftime("%m-%d")}，'
                       f'{aggregate.fmt_duration(worst["metrics"]["consumption_minutes"])}。')
 
+    cur_key = week_key(today) if kind == "weekly" else month_key(today)
     tpl = Template(TEMPLATE.read_text(encoding="utf-8"))
     out = tpl.safe_substitute(
         title=f"余光 · {period_cn}汇总",
         period=period_cn,
         range=title_cn,
+        nav_links=_period_nav_links(kind, cur_key, today),
         summary=_esc(summary_line(data, unit)),
         sub=_esc(best_text or "这个周期还没有可对比的数据。"),
         cards=_cards(data, kind),

@@ -77,6 +77,7 @@ class Intervener:
         self.judge = judge
         self.notifier = notifier
         self.rng = random.Random()
+        self.last_alert_target: dict | None = None
 
     def check(self, block, now: int | None = None) -> dict | None:
         now = int(now or time.time())
@@ -95,6 +96,12 @@ class Intervener:
         }
         text = pick_text(verdict.level, ctx, self.rng)
 
+        self.last_alert_target = {
+            "proc": (block.get("proc") or "").strip(),
+            "title": (block.get("title") or "").strip(),
+            "activity": (block.get("activity") or "").strip(),
+            "ts": now,
+        }
         self.judge.note_alert(verdict, now)
         log.info("L%d 提醒：%s（%s，%s）", verdict.level, text,
                  verdict.rule_id, label(block["category"]))

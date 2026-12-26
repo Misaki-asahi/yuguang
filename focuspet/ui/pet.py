@@ -16,13 +16,15 @@ import time
 from pathlib import Path
 
 from PySide6.QtCore import QPoint, QRect, QTimer, Qt
-from PySide6.QtGui import (QColor, QCursor, QFont, QGuiApplication, QPainter,
-                           QPainterPath, QPen, QPixmap, QRegion)
-from PySide6.QtWidgets import QWidget
+from PySide6.QtGui import (QAction, QColor, QCursor, QFont, QGuiApplication,
+                           QPainter, QPainterPath, QPen, QPixmap, QRegion)
+from PySide6.QtWidgets import QMenu, QWidget
 
+from .. import config
 from ..anim.assets import AssetStore
 from ..anim.manifest import load_pack
 from ..anim.player import FramePlayer
+from .theme import APP_STYLE
 
 W, H = 220, 210
 BODY = QColor("#F6C87A")
@@ -41,9 +43,11 @@ WALK_INTERVAL_MS = 40
 
 
 class Pet(QWidget):
-    def __init__(self, cfg: dict):
+    def __init__(self, cfg: dict, app=None, tray=None):
         super().__init__()
         self.cfg = cfg
+        self.app = app
+        self.tray = tray
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setToolTip("余光 · 右键有菜单")
@@ -94,6 +98,19 @@ class Pet(QWidget):
         self.move(int(pos[0]), int(pos[1]))
         self._mode = "top"
         self.set_mode(cfg["ui"].get("pet_mode", "top"))
+
+    def set_wander(self, enabled: bool) -> None:
+        """热切换自由踱步，无需重启。"""
+        self._wander = bool(enabled)
+        if self._wander:
+            if not self._walk.isActive():
+                self._walk.start(WALK_INTERVAL_MS)
+        else:
+            if self._walk.isActive():
+                self._walk.stop()
+            self._vx = self._vy = 0.0
+            self.state = "idle"
+            self._play_idle()
 
     # ---------------------------------------------------------------- 显示层级
     MODES = ("top", "desktop", "hidden")
@@ -200,13 +217,30 @@ class Pet(QWidget):
             self._play_idle()
 
     def show_idle_pos(self) -> None:
-        """把桌宠放到屏幕右下角贴边（首次启动 / 从全屏退出时）。"""
+        """把桌宠放到屏幕右下角贴边（首次启动 / 坐标越界时）。"""
         screen = self.screen() or QGuiApplication.primaryScreen()
         if screen is None:
             return
         area = screen.availableGeometry()
         self.move(area.x() + area.width() - self.width() + 40,
                   area.y() + area.height() - self.height() + 10)
+
+    def ensure_on_screen(self) -> None:
+        """若配置坐标仍在可用屏幕范围内则保留，否则回落到右下角默认位置。"""
+        saved = self.cfg["ui"].get("pet_position")
+        if not saved or len(saved) < 2:
+            self.show_idle_pos()
+            return
+        x, y = int(saved[0]), int(saved[1])
+        screens = QGuiApplication.screens() or []
+        for sc in screens:
+            area = sc.availableGeometry()
+            # 允许贴边半隐藏（宽度的 60% 内）
+            if (area.left() - self.width() * 0.6 <= x <= area.right() - self.width() * 0.2
+                    and area.top() - 20 <= y <= area.bottom() - 40):
+                self.move(x, y)
+                return
+        self.show_idle_pos()
 
     def alert(self, text: str, ms: int = 5000, level: int = 1) -> None:
         self.text = text
@@ -341,7 +375,7 @@ class Pet(QWidget):
         self.cfg["ui"]["pet_position"] = [self.x(), self.y()]
         self._rest_until = time.monotonic() + random.uniform(2.0, 4.0)
 
-        # 没怎么动 = 点一下：播一个点击回应；真拖过就回待机
+        # 没怎么动 = 点一下：播一个点击回应；真拖过就持久化坐标并回待机
         if self._moved <= 6:
             key = self._pack.pick_event("click") if self._pack is not None else None
             if key is not None:
@@ -350,6 +384,10 @@ class Pet(QWidget):
             else:
                 self._play_idle()
         else:
+            try:
+                config.save(self.cfg)
+            except Exception:
+                pass
             self._play_idle()
         self._press_pos = None
         self._moved = 0
@@ -357,6 +395,120 @@ class Pet(QWidget):
 
     def mouseDoubleClickEvent(self, e):
         self._clear_text()
+
+    def contextMenuEvent(self, e) -> None:
+        """桌宠右键菜单：即时豁免当前窗口、小休、设目标、开面板与隐藏。"""
+        menu = QMenu(self)
+        menu.setStyleSheet(APP_STYLE)
+
+        app = self.app
+        tray = self.tray
+        judge = getattr(app, "judge", None) if app is not None else None
+
+        # 1) 「我在做正事（今日免打扰）」
+        resolve_fn = getattr(app, "resolve_exempt_target", None) if app is not None else None
+        target = resolve_fn() if callable(resolve_fn) else None
+        if target is not None:
+            _proc, _kw, label_txt = target
+            short = label_txt if len(label_txt) <= 26 else label_txt[:26] + "…"
+            act_ex = QAction(f"我在做正事（今日免打扰：{short}）", menu)
+            act_ex.triggered.connect(self._exempt_current)
+            menu.addAction(act_ex)
+        else:
+            act_ex = QAction("我在做正事（暂无可豁免窗口）", menu)
+            act_ex.setEnabled(False)
+            menu.addAction(act_ex)
+
+        exempt_list = (
+            judge.exempt_today_entries()
+            if (judge is not None and hasattr(judge, "exempt_today_entries"))
+            else []
+        )
+        if exempt_list:
+            act_clr = QAction(f"清除今日临时豁免（{len(exempt_list)} 条）", menu)
+            act_clr.triggered.connect(self._clear_exempt)
+            menu.addAction(act_clr)
+
+        menu.addSeparator()
+
+        # 2) 小休开关
+        if judge is not None and hasattr(judge, "rest_remaining"):
+            rem = judge.rest_remaining()
+            if rem > 0:
+                rem_min = max(1, (rem + 59) // 60)
+                act_rest = QAction(f"结束小休（剩 {rem_min} 分钟）", menu)
+            else:
+                mins = int(self.cfg["judge"].get("rest_minutes", 10))
+                act_rest = QAction(f"小休 {mins} 分钟", menu)
+            act_rest.triggered.connect(self._toggle_rest)
+            menu.addAction(act_rest)
+
+        # 3) 面板、目标、纠错
+        if tray is not None:
+            act_panel = QAction("打开控制面板", menu)
+            act_panel.triggered.connect(lambda: tray.open_panel())
+            menu.addAction(act_panel)
+
+            goal = app.store.active_goal() if app is not None else None
+            act_goal = QAction("更换目标…" if goal else "设定目标…", menu)
+            act_goal.triggered.connect(tray._start_focus)
+            menu.addAction(act_goal)
+
+            act_fix = QAction("纠错与习惯…", menu)
+            act_fix.triggered.connect(tray._open_fix)
+            menu.addAction(act_fix)
+
+        menu.addSeparator()
+        act_hide = QAction("隐藏桌宠（改为托盘提醒）", menu)
+        act_hide.triggered.connect(self._hide_pet)
+        menu.addAction(act_hide)
+
+        menu.exec(e.globalPos())
+
+    def _exempt_current(self) -> None:
+        if self.app is None or not hasattr(self.app, "exempt_current_today"):
+            return
+        entry = self.app.exempt_current_today()
+        if entry:
+            lbl = entry.get("label") or entry.get("proc") or ""
+            self.alert(f"知道了，今天不再提醒 {lbl}", ms=3500, level=1)
+
+    def _clear_exempt(self) -> None:
+        if self.app is None or not hasattr(self.app, "clear_today_exempt"):
+            return
+        n = self.app.clear_today_exempt()
+        if n:
+            self.alert(f"已清除今日 {n} 条临时免打扰", ms=3000, level=1)
+
+    def _toggle_rest(self) -> None:
+        judge = getattr(self.app, "judge", None) if self.app is not None else None
+        if judge is None:
+            return
+        if judge.rest_remaining() > 0:
+            judge.end_rest()
+            self.alert("小休结束，继续记录", ms=2500, level=1)
+        else:
+            judge.start_rest()
+            mins = int(self.cfg["judge"].get("rest_minutes", 10))
+            self.alert(f"好，休息 {mins} 分钟不打扰你", ms=3000, level=1)
+        if self.tray is not None and self.tray.panel is not None:
+            self.tray.panel.refresh()
+
+    def _hide_pet(self) -> None:
+        self.cfg["ui"]["pet_mode"] = "hidden"
+        try:
+            config.save(self.cfg)
+        except Exception:
+            pass
+        self.set_mode("hidden")
+        if self.tray is not None:
+            if self.tray.panel is not None:
+                idx = self.tray.panel.pet_mode.findData("hidden")
+                if idx >= 0:
+                    self.tray.panel.pet_mode.blockSignals(True)
+                    self.tray.panel.pet_mode.setCurrentIndex(idx)
+                    self.tray.panel.pet_mode.blockSignals(False)
+            self.tray.message("余光", "桌宠已隐藏，提醒将改走托盘通知；可在控制面板恢复显示。")
 
     # ---------------------------------------------------------------- 绘制
     def paintEvent(self, _):
@@ -480,22 +632,22 @@ class Pet(QWidget):
         w = self.width()
         rect = QRect(6, 6, w - 12, 76)
         path = QPainterPath()
-        path.addRoundedRect(rect, 10, 10)
-        p.setPen(QPen(QColor("#DDE2E8"), 1))
-        p.setBrush(QColor(255, 255, 255, 246))
+        path.addRoundedRect(rect, 8, 8)
+        p.setPen(QPen(QColor("#C2C9C1"), 1))
+        p.setBrush(QColor(255, 255, 255, 250))
         p.drawPath(path)
 
         # 小尾巴
         p.setPen(Qt.NoPen)
-        p.setBrush(QColor(255, 255, 255, 246))
+        p.setBrush(QColor(255, 255, 255, 250))
         tri = QPainterPath()
-        tri.moveTo(w / 2 - 8, 82)
-        tri.lineTo(w / 2 + 8, 82)
-        tri.lineTo(w / 2, 96)
+        tri.moveTo(w / 2 - 7, 82)
+        tri.lineTo(w / 2 + 7, 82)
+        tri.lineTo(w / 2, 94)
         tri.closeSubpath()
         p.drawPath(tri)
 
-        p.setPen(QColor("#1F2937"))
+        p.setPen(QColor("#171B21"))
         f = QFont("Microsoft YaHei", 9)
         p.setFont(f)
         p.drawText(rect.adjusted(10, 6, -10, -6),

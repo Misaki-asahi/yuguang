@@ -52,11 +52,16 @@ class Scheduler:
         self.cfg = cfg
         self.store = store
         self.rules = ruleset or RuleSet()
-        base = int(cfg["analyze"].get("batch_minutes", 15)) * 60
+        self.batch_sec = 60
+        self.reload_config()
+
+    def reload_config(self) -> None:
+        """配置变更后热更新批次时长，无需重启常驻进程。"""
+        base = max(60, int(self.cfg["analyze"].get("batch_minutes", 15)) * 60)
         # 规则的批次窗口：没有配视觉模型时，分析是零成本的，按 1 分钟一批走，
         # 这样「今日概览」和日报不会因为等一个 15 分钟窗口而显示 0。
         # 一旦配了模型，就回到 design 里的 15 分钟一批（成本控制）。
-        self.batch_sec = base if vlm.enabled(cfg) else min(60, base)
+        self.batch_sec = base if vlm.enabled(self.cfg) else min(60, base)
 
     # ---------------------------------------------------------------- 主循环
     def run(self, now: int | None = None) -> int:
@@ -565,10 +570,24 @@ class Scheduler:
         if not merged:
             return None
         last = dict(merged[-1])
-        procs = [r["proc"] for r in samples
-                 if int(last["start_ts"]) <= int(r["ts"]) <= int(last["end_ts"])
-                 and r["proc"]]
-        last["proc"] = max(set(procs), key=procs.count) if procs else ""
+        procs: dict[str, int] = {}
+        titles: dict[tuple[str, str], int] = {}
+        for r in samples:
+            if not (int(last["start_ts"]) <= int(r["ts"]) <= int(last["end_ts"])):
+                continue
+            p = (r["proc"] or "").strip()
+            if not p:
+                continue
+            procs[p] = procs.get(p, 0) + 1
+            t = "" if r["sensitive"] else (r["title"] or "").strip()[:80]
+            titles[(p, t)] = titles.get((p, t), 0) + 1
+        dom_proc = max(procs, key=procs.get) if procs else ""
+        last["proc"] = dom_proc
+        if dom_proc:
+            pt = {k: v for k, v in titles.items() if k[0] == dom_proc}
+            last["title"] = max(pt, key=pt.get)[1] if pt else ""
+        else:
+            last["title"] = ""
         last["exempt"] = bool(last.get("exempt", False))
         return last
 

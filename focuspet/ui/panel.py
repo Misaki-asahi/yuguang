@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
-"""控制面板：托盘图标找不到时的主入口。
+"""控制面板：余光的日常主控台（素纸账本风格）。
 
-一张窗口装下今日数字、目标声明、快捷预设、小休开关、日报/周报/月报、
-暂停、开机自启、日报时间、退出。关闭窗口只是隐藏，程序继续在后台记录。
+无嵌套卡片：目标声明、单层今日账目带、实时识别状态、报表与偏好一屏直达。
+关闭窗口只是隐藏，后台继续记录。
 """
 from __future__ import annotations
 
@@ -33,7 +33,7 @@ class ControlPanel(QWidget):
         self.app = app
         self.setWindowTitle("余光 · 控制面板")
         self.setStyleSheet(APP_STYLE)
-        self.setMinimumWidth(480)
+        self.setMinimumWidth(468)
         self._build()
         self.refresh()
         self._timer = QTimer(self)
@@ -41,7 +41,7 @@ class ControlPanel(QWidget):
         self._timer.start(5000)
 
     # ---------------------------------------------------------------- 布局
-    def _card(self, name: str = "card") -> tuple[QFrame, QVBoxLayout]:
+    def _surface(self, name: str = "surface") -> tuple[QFrame, QVBoxLayout]:
         frame = QFrame()
         frame.setObjectName(name)
         lay = QVBoxLayout(frame)
@@ -49,48 +49,66 @@ class ControlPanel(QWidget):
         lay.setSpacing(10)
         return frame, lay
 
-    def _kpi_box(self, title: str) -> tuple[QFrame, QLabel]:
-        box = QFrame()
-        box.setObjectName("kpi")
-        lay = QVBoxLayout(box)
-        lay.setContentsMargins(10, 9, 10, 9)
-        lay.setSpacing(2)
+    def _kpi_col(self, title: str, accent: str = "") -> tuple[QWidget, QLabel]:
+        col = QWidget()
+        col.setStyleSheet("background:transparent;")
+        lay = QVBoxLayout(col)
+        lay.setContentsMargins(12, 11, 12, 11)
+        lay.setSpacing(3)
         val = QLabel("—")
         val.setObjectName("kpiVal")
+        if accent:
+            val.setProperty("accent", accent)
         val.setAlignment(Qt.AlignCenter)
         lbl = QLabel(title)
         lbl.setObjectName("kpiName")
         lbl.setAlignment(Qt.AlignCenter)
         lay.addWidget(val)
         lay.addWidget(lbl)
-        return box, val
+        return col, val
+
+    def _vdiv(self) -> QFrame:
+        d = QFrame()
+        d.setObjectName("vdiv")
+        return d
 
     def _build(self) -> None:
         root = QVBoxLayout(self)
         root.setContentsMargins(18, 16, 18, 16)
         root.setSpacing(12)
 
-        # ---- 顶栏 Header
+        # ---- 顶栏：品牌名 + 运行状态签
         head = QHBoxLayout()
         title_col = QVBoxLayout()
-        title_col.setSpacing(1)
+        title_col.setSpacing(2)
         title = QLabel("余光")
         title.setObjectName("title")
-        sub = QLabel("用余光看着你 · 本地记录不上传")
+        sub = QLabel("本地记录，不上传")
         sub.setObjectName("subtitle")
         title_col.addWidget(title)
         title_col.addWidget(sub)
 
-        self.lbl_state = QLabel("● 正在记录")
-        self.lbl_state.setObjectName("pill")
+        badge = QFrame()
+        badge.setObjectName("statusBadge")
+        b_lay = QHBoxLayout(badge)
+        b_lay.setContentsMargins(10, 5, 10, 5)
+        b_lay.setSpacing(7)
+        self._state_dot = QFrame()
+        self._state_dot.setObjectName("statusDot")
+        self._state_dot.setProperty("status", "running")
+        self.lbl_state = QLabel("正在记录")
+        self.lbl_state.setObjectName("statusText")
         self.lbl_state.setProperty("status", "running")
+        b_lay.addWidget(self._state_dot, 0, Qt.AlignVCenter)
+        b_lay.addWidget(self.lbl_state, 0, Qt.AlignVCenter)
+
         head.addLayout(title_col)
         head.addStretch()
-        head.addWidget(self.lbl_state, 0, Qt.AlignVCenter)
+        head.addWidget(badge, 0, Qt.AlignVCenter)
         root.addLayout(head)
 
-        # ---- 卡片 1：目标与状态切换
-        goal_card, goal_lay = self._card("goalCard")
+        # ---- 区域 1：今日目标与小休
+        goal_box, goal_lay = self._surface()
         goal_top = QHBoxLayout()
         goal_top.setSpacing(8)
         self.lbl_goal = QLabel("")
@@ -103,12 +121,12 @@ class ControlPanel(QWidget):
         self.goal_kind = QComboBox()
         for key, name in goalkind.KINDS.items():
             self.goal_kind.addItem(name, key)
-        self.goal_kind.setToolTip("选「学习」时，看课程视频不算跑偏；不选则按目标文字猜")
+        self.goal_kind.setToolTip("选「学习」时，看课程视频不算跑偏；修改立即生效")
+        self.goal_kind.currentIndexChanged.connect(self._change_goal_kind)
         goal_top.addWidget(kind_lbl)
         goal_top.addWidget(self.goal_kind)
         goal_lay.addLayout(goal_top)
 
-        # 主目标操作按钮 + 独立的「小休」按钮（留足宽度，绝不截断）
         act_row = QHBoxLayout()
         act_row.setSpacing(8)
         self.btn_carry = QPushButton("")
@@ -127,7 +145,6 @@ class ControlPanel(QWidget):
         act_row.addWidget(self.btn_rest, 0)
         goal_lay.addLayout(act_row)
 
-        # 快捷目标预设药丸行（单独一行，3 等分，宽敞美观）
         row_quick = QHBoxLayout()
         row_quick.setSpacing(8)
         presets = list(self.app.cfg["ui"].get("goal_presets") or [])[:3]
@@ -145,31 +162,39 @@ class ControlPanel(QWidget):
             self._preset_buttons.append(b)
         if self._preset_buttons:
             goal_lay.addLayout(row_quick)
-        root.addWidget(goal_card)
+        root.addWidget(goal_box)
 
-        # ---- 卡片 2：今日速览 KPI
-        stat_card, stat_lay = self._card()
-        stat_title = QLabel("今日速览")
-        stat_title.setObjectName("sectionTitle")
-        stat_lay.addWidget(stat_title)
+        # ---- 区域 2：今日速览（单层三列账目带，无子卡片嵌套）
+        strip = QFrame()
+        strip.setObjectName("ledgerStrip")
+        strip_lay = QHBoxLayout(strip)
+        strip_lay.setContentsMargins(0, 0, 0, 0)
+        strip_lay.setSpacing(0)
+        c_total, self._kpi_total = self._kpi_col("在电脑前")
+        c_focus, self._kpi_focus = self._kpi_col("深度专注", accent="focus")
+        c_ratio, self._kpi_ratio = self._kpi_col("有效比")
+        strip_lay.addWidget(c_total, 1)
+        strip_lay.addWidget(self._vdiv())
+        strip_lay.addWidget(c_focus, 1)
+        strip_lay.addWidget(self._vdiv())
+        strip_lay.addWidget(c_ratio, 1)
+        root.addWidget(strip)
 
-        kpi_row = QHBoxLayout()
-        kpi_row.setSpacing(8)
-        b_total, self._kpi_total = self._kpi_box("在电脑前")
-        b_focus, self._kpi_focus = self._kpi_box("深度专注")
-        b_ratio, self._kpi_ratio = self._kpi_box("有效比")
-        for box in (b_total, b_focus, b_ratio):
-            kpi_row.addWidget(box, 1)
-        stat_lay.addLayout(kpi_row)
-
+        meta_col = QVBoxLayout()
+        meta_col.setContentsMargins(2, 0, 2, 0)
+        meta_col.setSpacing(3)
         self.lbl_stats = QLabel("")
         self.lbl_stats.setObjectName("stats")
         self.lbl_stats.setWordWrap(True)
-        stat_lay.addWidget(self.lbl_stats)
-        root.addWidget(stat_card)
+        self.lbl_live = QLabel("")
+        self.lbl_live.setObjectName("liveStatus")
+        self.lbl_live.setWordWrap(True)
+        meta_col.addWidget(self.lbl_stats)
+        meta_col.addWidget(self.lbl_live)
+        root.addLayout(meta_col)
 
-        # ---- 卡片 3：账单与校准工具
-        tool_card, tool_lay = self._card()
+        # ---- 区域 3：账单与工具
+        tool_box, tool_lay = self._surface()
         tool_title = QLabel("账单与工具")
         tool_title.setObjectName("sectionTitle")
         tool_lay.addWidget(tool_title)
@@ -196,10 +221,10 @@ class ControlPanel(QWidget):
         row2.addWidget(b_settings, 1)
         row2.addWidget(b_fix, 1)
         tool_lay.addLayout(row2)
-        root.addWidget(tool_card)
+        root.addWidget(tool_box)
 
-        # ---- 卡片 4：桌面行为与常规设置
-        pref_card, pref_lay = self._card()
+        # ---- 区域 4：桌面行为与常规设置
+        pref_box, pref_lay = self._surface()
         row_pet = QHBoxLayout()
         row_pet.setSpacing(10)
         lbl_pet = QLabel("桌宠显示")
@@ -228,13 +253,13 @@ class ControlPanel(QWidget):
         self.time_edit = QTimeEdit()
         self.time_edit.setDisplayFormat("HH:mm")
         hh, mm = self._report_hm()
-        self.time_edit.blockSignals(True)          # 初始化不要触发保存
+        self.time_edit.blockSignals(True)
         self.time_edit.setTime(QTime(hh, mm))
         self.time_edit.blockSignals(False)
         self.time_edit.timeChanged.connect(self._save_report_time)
         row3.addWidget(self.time_edit)
         pref_lay.addLayout(row3)
-        root.addWidget(pref_card)
+        root.addWidget(pref_box)
 
         quit_btn = QPushButton("退出余光")
         quit_btn.setObjectName("danger")
@@ -254,18 +279,21 @@ class ControlPanel(QWidget):
             if judge is not None and hasattr(judge, "rest_remaining"):
                 rem = judge.rest_remaining()
             if self.app.paused:
-                self.lbl_state.setText("● 已暂停")
+                self.lbl_state.setText("已暂停")
                 status_key = "paused"
             elif rem > 0:
                 rem_min = max(1, (rem + 59) // 60)
-                self.lbl_state.setText(f"● 小休中（剩 {rem_min} 分钟）")
+                self.lbl_state.setText(f"小休中（剩 {rem_min} 分钟）")
                 status_key = "resting"
             else:
-                self.lbl_state.setText("● 正在记录")
+                self.lbl_state.setText("正在记录")
                 status_key = "running"
             if self.lbl_state.property("status") != status_key:
                 self.lbl_state.setProperty("status", status_key)
                 _repolish(self.lbl_state)
+            if self._state_dot.property("status") != status_key:
+                self._state_dot.setProperty("status", status_key)
+                _repolish(self._state_dot)
 
             rest_mins = int(self.app.cfg["judge"].get("rest_minutes", 10))
             if hasattr(self, "btn_rest"):
@@ -285,11 +313,16 @@ class ControlPanel(QWidget):
                 gk = goal["kind"] if "kind" in goal.keys() else "auto"
                 suffix = "" if gk == "auto" else f"（{goalkind.label(gk)}）"
                 self.lbl_goal.setText(f"今日目标：{goal['text']}{suffix}")
+                self.lbl_goal.setProperty("empty", "false")
                 idx = self.goal_kind.findData(gk)
-                if idx >= 0:
+                if idx >= 0 and self.goal_kind.currentIndex() != idx:
+                    self.goal_kind.blockSignals(True)
                     self.goal_kind.setCurrentIndex(idx)
+                    self.goal_kind.blockSignals(False)
             else:
-                self.lbl_goal.setText("尚未声明今日目标 —— 当前只统计时长")
+                self.lbl_goal.setText("尚未声明今日目标，当前只统计时长")
+                self.lbl_goal.setProperty("empty", "true")
+            _repolish(self.lbl_goal)
 
             if goal:
                 self.btn_carry.hide()
@@ -323,6 +356,14 @@ class ControlPanel(QWidget):
                 f"{focus_note}消耗 {fmt_duration(m['consumption_minutes'])} · "
                 f"切换 {m['switches']} 次"
             )
+
+            live_fn = getattr(self.app, "current_activity_summary", None)
+            if callable(live_fn):
+                self.lbl_live.setText(live_fn())
+                self.lbl_live.show()
+            else:
+                self.lbl_live.hide()
+
             self.btn_pause.setText("继续采集" if self.app.paused else "暂停采集")
             if not self.app.paused:
                 self.chk_autostart.setChecked(autostart.is_installed())
@@ -330,7 +371,6 @@ class ControlPanel(QWidget):
             log.debug("刷新面板失败", exc_info=True)
 
     def _set_primary(self, btn, on: bool) -> None:
-        """切换按钮的主/次样式（QSS 按 objectName 命中，改完必须重新 polish）。"""
         name = "primary" if on else ""
         if btn.objectName() == name:
             return
@@ -338,7 +378,6 @@ class ControlPanel(QWidget):
         _repolish(btn)
 
     def focus_goal(self) -> None:
-        """把光标放到目标声明上：有「沿用上次」就落它，否则落「设定目标」。"""
         target = self.btn_carry if self.btn_carry.isVisible() else self.btn_goal
         target.setFocus(Qt.OtherFocusReason)
         self.raise_()
@@ -352,6 +391,13 @@ class ControlPanel(QWidget):
             return 22, 0
 
     # ---------------------------------------------------------------- 动作
+    def _change_goal_kind(self, _index: int) -> None:
+        """已有目标时，直接切换类型下拉框立即落库生效。"""
+        kind = str(self.goal_kind.currentData() or "auto")
+        upd = getattr(self.app.store, "update_active_goal_kind", None)
+        if callable(upd) and upd(kind):
+            self.refresh()
+
     def _set_goal(self) -> None:
         goal = self.app.store.active_goal()
         title = "更换目标" if goal else "设定目标"
@@ -366,7 +412,6 @@ class ControlPanel(QWidget):
             self.refresh()
 
     def _apply_preset(self, text: str, kind: str) -> None:
-        """点击快捷目标预设：直接切换目标与类型，并结束小休。"""
         self.app.store.set_goal(text, kind=kind)
         judge = getattr(self.app, "judge", None)
         if judge is not None and hasattr(judge, "end_rest"):
@@ -384,7 +429,6 @@ class ControlPanel(QWidget):
         self.refresh()
 
     def _change_pet_mode(self, _index: int) -> None:
-        """桌宠显示层级：立即生效并写回 config.yaml。"""
         mode = str(self.pet_mode.currentData() or "top")
         self.app.cfg["ui"]["pet_mode"] = mode
         config.save(self.app.cfg)
@@ -394,9 +438,17 @@ class ControlPanel(QWidget):
         log.info("桌宠显示层级改为 %s", mode)
 
     def _carry_goal(self) -> None:
-        text = self.app.store.last_goal_before(day_of(time.time()))
+        day = day_of(time.time())
+        detail_fn = getattr(self.app.store, "last_goal_detail_before", None)
+        if callable(detail_fn):
+            text, kind = detail_fn(day)
+        else:
+            text, kind = self.app.store.last_goal_before(day), "auto"
         if text:
-            self.app.store.set_goal(text)
+            self.app.store.set_goal(text, kind=kind)
+            judge = getattr(self.app, "judge", None)
+            if judge is not None and hasattr(judge, "end_rest"):
+                judge.end_rest()
             self.refresh()
 
     def _toggle_pause(self) -> None:
@@ -413,10 +465,14 @@ class ControlPanel(QWidget):
             QMessageBox.warning(self, "生成失败", str(exc))
 
     def _after_render(self, path, what: str) -> None:
-        """先报告「生成了」，再说清楚浏览器到底开没开——别骗人。"""
+        """浏览器打开成功时改用非阻断通知，失败才弹窗指路。"""
         from ..report.render import open_in_browser
         if open_in_browser(path, self.app.cfg):
-            QMessageBox.information(self, what, f"已生成并打开：\n{path.name}")
+            notify_fn = getattr(self.app, "notify", None)
+            if callable(notify_fn):
+                notify_fn(what, f"已生成并打开 {path.name}")
+            self.lbl_live.setText(f"已生成并打开{what}：{path.name}")
+            self.lbl_live.show()
             return
         QMessageBox.warning(
             self, what,
@@ -433,15 +489,16 @@ class ControlPanel(QWidget):
         from ..report.summary import render_period
         try:
             path = render_period(self.app.cfg, self.app.store, kind, open_browser=False)
-            self._after_render(path, "汇总")
+            self._after_render(path, "周报" if kind == "weekly" else "月报")
         except Exception as exc:
             QMessageBox.warning(self, "生成失败", str(exc))
 
     def _open_settings(self) -> None:
         from .settings import SettingsDialog
-        dlg = SettingsDialog(self.app.cfg, self)
+        dlg = SettingsDialog(self.app.cfg, self, app=self.app)
         if dlg.exec():
             dlg.apply()
+            self.refresh()
 
     def _open_fix(self) -> None:
         from .fix import FixDialog
@@ -472,7 +529,6 @@ class ControlPanel(QWidget):
         from PySide6.QtWidgets import QApplication
         QApplication.quit()
 
-    # 关窗口只是藏起来，后台继续记录
     def closeEvent(self, event) -> None:
         event.ignore()
         self.hide()

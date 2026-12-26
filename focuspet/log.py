@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import sys
 import time
 from logging.handlers import TimedRotatingFileHandler
@@ -20,17 +21,18 @@ def setup(verbose: bool = False) -> None:
     if _configured:
         return
     _configured = True
-    config.ensure_dirs()
     root = logging.getLogger("focuspet")
     root.setLevel(logging.DEBUG if verbose else logging.INFO)
     root.propagate = False
 
-    fh = TimedRotatingFileHandler(
-        Path(config.LOGS) / "focuspet.log",
-        when="midnight", backupCount=7, encoding="utf-8",
-    )
-    fh.setFormatter(logging.Formatter(_FMT, _DATEFMT))
-    root.addHandler(fh)
+    if os.environ.get("FOCUSPET_NO_FILE_LOG") != "1" and "unittest" not in sys.modules:
+        config.ensure_dirs()
+        fh = TimedRotatingFileHandler(
+            Path(config.LOGS) / "focuspet.log",
+            when="midnight", backupCount=7, encoding="utf-8",
+        )
+        fh.setFormatter(logging.Formatter(_FMT, _DATEFMT))
+        root.addHandler(fh)
 
     sh = logging.StreamHandler(sys.stdout)
     sh.setFormatter(logging.Formatter(_FMT, _DATEFMT))

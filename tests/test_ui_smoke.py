@@ -118,10 +118,42 @@ class TestUISmoke(unittest.TestCase):
                     self.assertEqual(dlg.rules_table.rowCount(), 0)
                     dlg.close()
 
-                    # SettingsDialog 构造与关闭
-                    sdlg = SettingsDialog(cfg)
+                    # SettingsDialog 构造、新选项保存与热更新回调
+                    reloaded = []
+                    fake_app.apply_runtime_settings = lambda: reloaded.append(True)
+                    sdlg = SettingsDialog(cfg, app=fake_app)
                     self.assertGreaterEqual(sdlg.privacy.count(), 3)
+                    sdlg.shot_fullscreen.setChecked(True)
+                    sdlg.rest_minutes.setValue(15)
+                    sdlg.pet_wander.setChecked(True)
+                    sdlg.apply()
+                    self.assertTrue(cfg["capture"]["shot_fullscreen"])
+                    self.assertEqual(cfg["judge"]["rest_minutes"], 15)
+                    self.assertTrue(cfg["ui"]["pet_wander"])
+                    self.assertEqual(reloaded, [True])
                     sdlg.close()
+
+                    # ControlPanel 直接改目标类型即时落库 + 实时状态行
+                    idx_study = panel.goal_kind.findData("study")
+                    panel.goal_kind.setCurrentIndex(idx_study)
+                    qt_app.processEvents()
+                    self.assertEqual(store.active_goal()["kind"], "study")
+
+                    # FixDialog 切换历史日期与清除今日临时豁免
+                    fake_app.judge.add_today_exempt("msedge.exe", keyword="测试")
+                    store.replace_blocks("2026-11-18", [{
+                        "start_ts": now - 90000, "end_ts": now - 89400,
+                        "category": "unknown", "activity": "昨天未识别",
+                        "on_task": None, "confidence": 0.3,
+                    }])
+                    dlg2 = FixDialog(fake_app)
+                    self.assertGreaterEqual(dlg2.day_combo.count(), 2)
+                    self.assertTrue(dlg2.btn_clear_exempt.isEnabled())
+                    dlg2.btn_clear_exempt.click()
+                    qt_app.processEvents()
+                    self.assertEqual(len(fake_app.judge.exempt_today_entries()), 0)
+                    dlg2.close()
+
                     panel.close()
                 finally:
                     store.close()

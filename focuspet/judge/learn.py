@@ -49,14 +49,20 @@ class Corrections:
         ruleset: RuleSet | None = None,
         save_golden: bool = True,
         golden_path: Path | str | None = None,
+        day: str | None = None,
     ) -> dict:
-        """改一个时间块的分类；make_rule=True 写入本地个人规则，save_golden=True 静默记录校准样例。"""
-        day = time.strftime("%Y-%m-%d", time.localtime())
-        blocks = {int(b["id"]): dict(b) for b in self.store.blocks(day)}
-        block = blocks.get(int(block_id))
+        """改一个时间块的分类；支持历史日期；make_rule=True 写入本地个人规则。"""
+        row = self.store.block_by_id(int(block_id)) if hasattr(self.store, "block_by_id") else None
+        if row is not None:
+            block = dict(row)
+        else:
+            target_day = day or time.strftime("%Y-%m-%d", time.localtime())
+            blocks = {int(b["id"]): dict(b) for b in self.store.blocks(target_day)}
+            block = blocks.get(int(block_id))
         if block is None:
-            raise ValueError(f"找不到时间块 #{block_id}（只支持改今天的）")
+            raise ValueError(f"找不到时间块 #{block_id}")
         old = block["category"]
+        block_day = str(block.get("date") or day or time.strftime("%Y-%m-%d", time.localtime()))
 
         # 严格只修改选中的这一段，不回溯改写当天其他已入库的时间段
         self.store.set_block_category(int(block_id), new_cat)
@@ -78,7 +84,7 @@ class Corrections:
                 res = golden.upsert_label(
                     self.store,
                     ruleset or RuleSet(),
-                    date=block.get("date") or day,
+                    date=block_day,
                     start_ts=int(block["start_ts"]),
                     end_ts=int(block["end_ts"]),
                     expected_category=new_cat,

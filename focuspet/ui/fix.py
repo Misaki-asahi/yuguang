@@ -1,13 +1,14 @@
 # -*- coding: utf-8 -*-
-"""纠错与习惯规则窗口：修正今日时间段分类，并管理本地私有规则（data/user_rules.yaml）。"""
+"""纠错与习惯规则窗口：支持最近 7 天时间段纠错、本机私有规则管理及今日临时豁免清理。"""
 from __future__ import annotations
 
 import time
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QHBoxLayout,
-                               QLabel, QMessageBox, QPushButton, QTableWidget,
-                               QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
+                               QHeaderView, QLabel, QMessageBox, QPushButton,
+                               QTableWidget, QTableWidgetItem, QTabWidget,
+                               QVBoxLayout, QWidget)
 
 from ..analyze.aggregate import CATEGORIES, label
 from ..analyze.rules import RuleSet
@@ -26,6 +27,7 @@ def _readonly_item(text: str) -> QTableWidgetItem:
 
 def _center_check(checked: bool = False) -> tuple[QWidget, QCheckBox]:
     wrap = QWidget()
+    wrap.setStyleSheet("background:transparent;")
     lay = QHBoxLayout(wrap)
     lay.setContentsMargins(0, 0, 0, 0)
     lay.setAlignment(Qt.AlignCenter)
@@ -41,7 +43,7 @@ class FixDialog(QDialog):
         self.app = app
         self.setWindowTitle("余光 · 纠错与习惯规则")
         self.setStyleSheet(APP_STYLE)
-        self.resize(980, 600)
+        self.resize(1000, 620)
         self._blocks: list[dict] = []
         self._rules_rows: list[dict] = []
 
@@ -52,38 +54,53 @@ class FixDialog(QDialog):
         self.tabs = QTabWidget()
         root.addWidget(self.tabs)
 
-        # ---- 页签 1：今日时间段纠错
+        # ---- 页签 1：时间段纠错（支持最近 7 天）
         tab_fix = QWidget()
+        tab_fix.setObjectName("tabPage")
         fix_lay = QVBoxLayout(tab_fix)
-        fix_lay.setContentsMargins(12, 12, 12, 12)
+        fix_lay.setContentsMargins(14, 14, 14, 14)
         fix_lay.setSpacing(10)
 
         tip = QLabel(
-            "默认只列今天「未识别」与拿不准的时间段；勾「显示今日全部时间段」可查看全天。"
+            "默认只列所选日期「未识别」与拿不准的时间段；勾选「显示全部时间段」可查看全天。"
             "仅勾选「记住规则」的条目会写入本机个人规则（不修改仓库文件、绝不上云端）。"
         )
         tip.setObjectName("hint")
         tip.setWordWrap(True)
         fix_lay.addWidget(tip)
 
-        self.chk_show_all = QCheckBox("显示今日全部时间段（含高置信度）")
+        ctrl_row = QHBoxLayout()
+        ctrl_row.setSpacing(12)
+        day_lbl = QLabel("日期")
+        day_lbl.setObjectName("hint")
+        self.day_combo = QComboBox()
+        self._populate_days()
+        self.day_combo.currentIndexChanged.connect(self._load_blocks)
+        ctrl_row.addWidget(day_lbl)
+        ctrl_row.addWidget(self.day_combo)
+
+        self.chk_show_all = QCheckBox("显示该日全部时间段（含高置信度）")
         self.chk_show_all.toggled.connect(self._load_blocks)
-        fix_lay.addWidget(self.chk_show_all)
+        ctrl_row.addWidget(self.chk_show_all)
+        ctrl_row.addStretch()
+        fix_lay.addLayout(ctrl_row)
 
         self.table = QTableWidget(0, 8)
         self.table.setHorizontalHeaderLabels([
-            "时间", "进程", "窗口标题", "现在", "改成", "匹配关键词（留空=整款软件）", "记住规则", "免提醒"
+            "时间", "进程", "窗口标题", "现在", "改成", "匹配关键词（留空=整款）", "记住规则", "免提醒"
         ])
         self.table.setAlternatingRowColors(True)
         self.table.setShowGrid(False)
         self.table.verticalHeader().setVisible(False)
         self.table.verticalHeader().setDefaultSectionSize(36)
+        hdr = self.table.horizontalHeader()
+        hdr.setSectionResizeMode(QHeaderView.Interactive)
+        hdr.setSectionResizeMode(2, QHeaderView.Stretch)
         self.table.setColumnWidth(0, 96)
         self.table.setColumnWidth(1, 130)
-        self.table.setColumnWidth(2, 230)
         self.table.setColumnWidth(3, 84)
-        self.table.setColumnWidth(4, 106)
-        self.table.setColumnWidth(5, 170)
+        self.table.setColumnWidth(4, 108)
+        self.table.setColumnWidth(5, 168)
         self.table.setColumnWidth(6, 72)
         self.table.setColumnWidth(7, 62)
         fix_lay.addWidget(self.table)
@@ -103,15 +120,16 @@ class FixDialog(QDialog):
         row_btn.addWidget(self.btn_save)
         fix_lay.addLayout(row_btn)
 
-        # ---- 页签 2：我的习惯规则
+        # ---- 页签 2：我的习惯规则 + 今日临时豁免
         tab_rules = QWidget()
+        tab_rules.setObjectName("tabPage")
         rules_lay = QVBoxLayout(tab_rules)
-        rules_lay.setContentsMargins(12, 12, 12, 12)
+        rules_lay.setContentsMargins(14, 14, 14, 14)
         rules_lay.setSpacing(10)
 
         rtip = QLabel(
-            "这里管理你本机私有规则（focuspet/data/user_rules.yaml）：仅影响本机判断，"
-            "拉取新版代码不会被覆盖，也绝不上传云端。双击「匹配关键词」可直接修改，留空代表匹配整款软件。"
+            "管理本机私有规则（focuspet/data/user_rules.yaml）：仅影响本机判断，"
+            "更新代码不会被覆盖，绝不上传云端。双击「匹配关键词」可直接编辑，留空匹配整款软件。"
         )
         rtip.setObjectName("hint")
         rtip.setWordWrap(True)
@@ -125,18 +143,31 @@ class FixDialog(QDialog):
         self.rules_table.setShowGrid(False)
         self.rules_table.verticalHeader().setVisible(False)
         self.rules_table.verticalHeader().setDefaultSectionSize(36)
+        rhdr = self.rules_table.horizontalHeader()
+        rhdr.setSectionResizeMode(QHeaderView.Interactive)
+        rhdr.setSectionResizeMode(2, QHeaderView.Stretch)
         self.rules_table.setColumnWidth(0, 56)
         self.rules_table.setColumnWidth(1, 165)
-        self.rules_table.setColumnWidth(2, 230)
         self.rules_table.setColumnWidth(3, 120)
         self.rules_table.setColumnWidth(4, 68)
-        self.rules_table.setColumnWidth(5, 130)
+        self.rules_table.setColumnWidth(5, 126)
         self.rules_table.setColumnWidth(6, 76)
         rules_lay.addWidget(self.rules_table)
 
         self.lbl_rules = QLabel("")
         self.lbl_rules.setObjectName("hint")
         rules_lay.addWidget(self.lbl_rules)
+
+        exempt_row = QHBoxLayout()
+        exempt_row.setSpacing(10)
+        self.lbl_exempt_today = QLabel("")
+        self.lbl_exempt_today.setObjectName("hint")
+        self.lbl_exempt_today.setWordWrap(True)
+        self.btn_clear_exempt = QPushButton("清除今日临时豁免")
+        self.btn_clear_exempt.clicked.connect(self._clear_today_exempt)
+        exempt_row.addWidget(self.lbl_exempt_today, 1)
+        exempt_row.addWidget(self.btn_clear_exempt, 0)
+        rules_lay.addLayout(exempt_row)
 
         rrow = QHBoxLayout()
         rrow.addStretch()
@@ -149,19 +180,37 @@ class FixDialog(QDialog):
         rrow.addWidget(self.btn_save_rules)
         rules_lay.addLayout(rrow)
 
-        self.tabs.addTab(tab_fix, "今日时间段纠错")
+        self.tabs.addTab(tab_fix, "时间段纠错")
         self.tabs.addTab(tab_rules, "我的习惯规则")
 
         self._load_blocks()
         self._load_user_rules()
 
+    def _populate_days(self) -> None:
+        today = day_of(time.time())
+        recent_fn = getattr(self.app.store, "recent_days", None)
+        days = list(recent_fn(7)) if callable(recent_fn) else []
+        ordered = [today] + [d for d in days if d != today]
+        ordered = ordered[:7]
+        self.day_combo.blockSignals(True)
+        self.day_combo.clear()
+        for d in ordered:
+            lbl = f"{d}（今天）" if d == today else d
+            self.day_combo.addItem(lbl, d)
+        self.day_combo.setCurrentIndex(0)
+        self.day_combo.blockSignals(False)
+
+    def _selected_day(self) -> str:
+        val = self.day_combo.currentData() if hasattr(self, "day_combo") else None
+        return str(val or day_of(time.time()))
+
     def _ruleset(self) -> RuleSet:
         rules = getattr(self.app, "rules", None)
         return rules if rules is not None else RuleSet()
 
-    # ---------------------------------------------------------------- 今日时段纠错
+    # ---------------------------------------------------------------- 时段纠错
     def _load_blocks(self) -> None:
-        day = day_of(time.time())
+        day = self._selected_day()
         blocks = [dict(b) for b in self.app.store.blocks(day)]
         show_all = bool(getattr(self, "chk_show_all", None) and self.chk_show_all.isChecked())
         rows = [
@@ -199,11 +248,12 @@ class FixDialog(QDialog):
             wrap_ex._chk = chk_ex  # type: ignore[attr-defined]
             self.table.setCellWidget(i, 7, wrap_ex)
 
-        self.lbl.setText(f"共 {len(self._blocks)} 段；仅改动了「改成」或勾选了「记住规则/免提醒」的段会被保存。")
+        self.lbl.setText(f"{day} 共 {len(self._blocks)} 段；仅改动了「改成」或勾选了「记住规则/免提醒」的段会被保存。")
 
     def _save_blocks(self) -> None:
         corr = Corrections(self.app.store)
         rs = self._ruleset()
+        day = self._selected_day()
         changed = 0
         rules_added = 0
 
@@ -245,6 +295,7 @@ class FixDialog(QDialog):
                     keyword=kw,
                     ruleset=rs,
                     save_golden=True,
+                    day=day,
                 )
                 changed += 1
                 if res.get("rule"):
@@ -261,6 +312,27 @@ class FixDialog(QDialog):
         self._load_user_rules()
 
     # ---------------------------------------------------------------- 我的习惯规则管理
+    def _refresh_today_exempt(self) -> None:
+        judge = getattr(self.app, "judge", None)
+        entries = judge.exempt_today_entries() if (judge and hasattr(judge, "exempt_today_entries")) else []
+        if not entries:
+            self.lbl_exempt_today.setText("今日临时免打扰：无")
+            self.btn_clear_exempt.setEnabled(False)
+            return
+        names = [
+            str(e.get("label") or e.get("proc") or "") if isinstance(e, dict) else str(e)
+            for e in entries
+        ]
+        names = [x for x in names if x]
+        self.lbl_exempt_today.setText(f"今日临时免打扰（{len(names)} 条）：" + "、".join(names[:4]))
+        self.btn_clear_exempt.setEnabled(True)
+
+    def _clear_today_exempt(self) -> None:
+        judge = getattr(self.app, "judge", None)
+        if judge is not None and hasattr(judge, "clear_today_exempt"):
+            judge.clear_today_exempt()
+        self._refresh_today_exempt()
+
     def _load_user_rules(self) -> None:
         rs = self._ruleset()
         self._rules_rows = rs.list_user_rules()
@@ -296,6 +368,7 @@ class FixDialog(QDialog):
         self.lbl_rules.setText(
             f"当前共有 {len(self._rules_rows)} 条个人习惯规则；精确带关键词的规则优先于整款软件规则。"
         )
+        self._refresh_today_exempt()
 
     def _save_user_rules(self) -> None:
         rs = self._ruleset()
