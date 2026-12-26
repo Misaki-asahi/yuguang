@@ -163,6 +163,50 @@ class TestVLM(unittest.TestCase):
         self.assertEqual(len(out), 1)
         self.assertIn("[Antigravity.exe:focuspet]", captured["user"])
 
+    def test_privacy_local_hard_block_min_conf_and_bool_parsing(self):
+        # P0-2: 全本地隐私档硬拦截云端 endpoint
+        cfg = copy.deepcopy(config.DEFAULTS)
+        cfg["privacy"]["mode"] = "local"
+        cfg["analyze"]["mode"] = "cloud"
+        cfg["analyze"]["endpoint"] = "https://open.bigmodel.cn/api/paas/v4"
+        cfg["analyze"]["model"] = "glm-4v-flash"
+        self.assertFalse(vlm.enabled(cfg))
+        txt, err = vlm._post(cfg, {"messages": []})
+        self.assertIsNone(txt)
+        self.assertIn("全本地", err or "")
+
+        # 本机回环地址允许启用
+        cfg["analyze"]["endpoint"] = "http://127.0.0.1:11434/v1"
+        self.assertTrue(vlm.enabled(cfg))
+
+        # meta_only 同样硬拦截
+        cfg["privacy"]["mode"] = "meta_only"
+        self.assertFalse(vlm.enabled(cfg))
+        txt2, err2 = vlm._post(cfg, {"messages": []})
+        self.assertIsNone(txt2)
+        self.assertIn("只记元数据", err2 or "")
+
+        # validate 尊重 min_conf 参数，且 match_goal 严格解析布尔值（"false" 不能被转成 True）
+        ws, we = _ts(12, 0), _ts(12, 15)
+        segs = vlm.validate(
+            [{"start": "12:00", "end": "12:15", "category": "deep_work",
+              "confidence": 0.7, "evidence": "写代码", "on_task": "false"}],
+            ws, we, min_conf=0.8,
+        )
+        self.assertEqual(segs[0]["category"], "unknown")
+        self.assertIs(segs[0]["on_task"], False)
+
+        with patch.object(
+            vlm, "_post",
+            return_value=('{"segments":[{"start":"12:00","end":"12:15","on_task":"false"}]}', None),
+        ):
+            out, _ = vlm.match_goal(
+                cfg, "2026-11-20", "写文档",
+                [{"start_ts": ws, "end_ts": we, "category": "deep_work", "activity": "写文档"}],
+            )
+        self.assertEqual(len(out), 1)
+        self.assertIs(out[0]["on_task"], False)
+
 
 if __name__ == "__main__":
     unittest.main()

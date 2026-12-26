@@ -73,6 +73,7 @@ class Pet(QWidget):
         self.gait = 0.0              # 走路节拍，和呼吸的 phase 分开
         self._drag: QPoint | None = None
         self._press_pos: QPoint | None = None
+        self._pre_alert_pos: QPoint | None = None
         self._moved = 0
         self._hide_timer = QTimer(self)
         self._hide_timer.setSingleShot(True)
@@ -139,6 +140,7 @@ class Pet(QWidget):
             self.hide()
             return
         self.move(pos)                  # 重建窗口后位置会丢，放回去
+        self.ensure_on_screen()         # 从隐藏恢复或拔掉副屏后保证仍在可见屏内
         self.show()
         self._apply_mask()
 
@@ -243,11 +245,15 @@ class Pet(QWidget):
         self.show_idle_pos()
 
     def alert(self, text: str, ms: int = 5000, level: int = 1) -> None:
+        if self._mode == "hidden":
+            return
         self.text = text
-        self.state = "alert" if level < 3 else "alert"
+        self.state = "alert"
         self.show()
         self.raise_()
         if level >= 3:
+            if self._pre_alert_pos is None:
+                self._pre_alert_pos = QPoint(self.pos())
             screen = self.screen() or QGuiApplication.primaryScreen()
             if screen is not None:
                 area = screen.availableGeometry()
@@ -263,11 +269,13 @@ class Pet(QWidget):
     def _clear_text(self) -> None:
         self.text = ""
         self.state = "idle"
+        if self._pre_alert_pos is not None:
+            self.move(self._pre_alert_pos)
+            self._pre_alert_pos = None
         if self._wander:
             # 走动模式下别瞬移回右下角，原地缓一下接着走
             self._vx = self._vy = 0.0
             self._rest_until = time.monotonic() + random.uniform(1.5, 3.5)
-        # 不走动模式（ui.pet_wander=false）就待在原地，别把用户拖好的位置挪走
         self._play_idle()
         self._apply_mask()
         self.update()
@@ -358,24 +366,35 @@ class Pet(QWidget):
                 self._play(self._pack.pick_event("drag") or "drag", loop=True)
             e.accept()
 
+    @staticmethod
+    def _has_adjacent_screen(area: QRect, side: str) -> bool:
+        """检测屏幕左右外侧是否相邻其他显示器，避免在双屏接缝处强行半隐藏吸附。"""
+        probe_y = area.center().y()
+        probe_x = area.left() - 25 if side == "left" else area.right() + 25
+        for sc in (QGuiApplication.screens() or []):
+            if sc.geometry().contains(probe_x, probe_y):
+                return True
+        return False
+
     def mouseReleaseEvent(self, e):
         if self._drag is None:
             return
         self._drag = None
-        # 贴边半隐藏：拖到边缘时收进去一半
         area = self._screen_area()
         x, y = self.x(), self.y()
-        w = self.width()
-        if x < area.left() + 20:
+        w, h = self.width(), self.height()
+        # 仅在没有相邻副屏的物理外边缘做贴边半隐藏
+        if x < area.left() + 20 and not self._has_adjacent_screen(area, "left"):
             x = area.left() - w // 2
-        elif x + w > area.x() + area.width() - 20:
+        elif x + w > area.x() + area.width() - 20 and not self._has_adjacent_screen(area, "right"):
             x = area.x() + area.width() - w // 2
-        self.move(max(area.left() - w // 2,
-                      min(x, area.x() + area.width() - w // 2)), y)
+        x = max(area.left() - w // 2, min(x, area.x() + area.width() - w // 2))
+        y = max(area.top(), min(y, area.bottom() - h + 20))
+        self.move(x, y)
         self.cfg["ui"]["pet_position"] = [self.x(), self.y()]
         self._rest_until = time.monotonic() + random.uniform(2.0, 4.0)
 
-        # 没怎么动 = 点一下：播一个点击回应；真拖过就持久化坐标并回待机
+        # 没怎么动 = 点一下：播一个点击回应；真拖过就取消 L3 归位、持久化坐标并回待机
         if self._moved <= 6:
             key = self._pack.pick_event("click") if self._pack is not None else None
             if key is not None:
@@ -384,6 +403,7 @@ class Pet(QWidget):
             else:
                 self._play_idle()
         else:
+            self._pre_alert_pos = None
             try:
                 config.save(self.cfg)
             except Exception:

@@ -71,7 +71,9 @@ def clean_shots(days: int, base: Path | None = None) -> tuple[int, int]:
                 continue
         except OSError:
             continue
-        if not str(d.resolve()).startswith(str(base.resolve())):
+        try:
+            d.resolve().relative_to(base.resolve())
+        except ValueError:
             log.warning("拒绝删除越界路径：%s", d)
             continue
         detach_shot_refs(d.name)          # 先断开日报引用，再删

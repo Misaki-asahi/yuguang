@@ -78,6 +78,11 @@ def merge_segments(segments: list[dict], gap: int = 180, min_len: int = 60) -> l
             continue
         prev = out[i - 1] if i > 0 else None
         nxt = out[i + 1] if i + 1 < len(out) else None
+        # 二次吸收短碎片时也绝不跨越 exempt 豁免边界，避免把免打扰段吞入非豁免邻居
+        if prev is not None and bool(prev.get("exempt")) != bool(s.get("exempt")):
+            prev = None
+        if nxt is not None and bool(nxt.get("exempt")) != bool(s.get("exempt")):
+            nxt = None
         if prev is None and nxt is None:
             i += 1
             continue

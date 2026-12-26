@@ -13,6 +13,7 @@ import html
 import json
 import os
 import subprocess
+import threading
 import time
 from pathlib import Path
 from string import Template
@@ -20,6 +21,7 @@ from string import Template
 from .. import config
 from ..analyze import aggregate, golden
 from ..capture.store import day_of
+from ..label_server import TOKEN_HEADER, get_label_token
 from ..log import get
 
 log = get("report")
@@ -248,8 +250,9 @@ def _cards(d: dict) -> str:
 
 
 def _ruler() -> str:
-    return "\n".join(
-        f'<i style="left:{h / 24 * 100:.4f}%">{h:02d}:00</i>' for h in range(0, 24, 3))
+    ticks = [f'<i style="left:{h / 24 * 100:.4f}%">{h:02d}:00</i>' for h in range(0, 24, 3)]
+    ticks.append('<i class="end">24:00</i>')
+    return "\n".join(ticks)
 
 
 def _timeline(d: dict) -> str:
@@ -267,7 +270,7 @@ def _timeline(d: dict) -> str:
         tip = f'{_hm(b["start_ts"])}–{_hm(b["end_ts"])} {aggregate.label(cat)}：{b.get("activity") or ""}'
         out.append(
             f'<a class="blk" href="#blk-{b["id"]}" style="left:{left:.3f}%;width:{width:.3f}%;'
-            f'background:{aggregate.color(cat)}" title="{_esc(tip)}"></a>')
+            f'background:{aggregate.color(cat)}" title="{_esc(tip)}" aria-label="{_esc(tip)}"></a>')
     return "\n".join(out)
 
 
@@ -302,12 +305,12 @@ def _nav_links(day: str, is_demo: bool) -> str:
 
 
 def _filter_bar_html(enable_labeling: bool) -> str:
-    cal_btn = '<button type="button" class="flt-btn" data-flt="calibrated">已校准</button>' if enable_labeling else ""
+    cal_btn = '<button type="button" class="flt-btn" data-flt="calibrated" aria-pressed="false">已校准</button>' if enable_labeling else ""
     return (
         '<div class="filter-bar" id="filterBar" role="group" aria-label="按类型筛选">'
-        '<button type="button" class="flt-btn active" data-flt="all">全部</button>'
-        '<button type="button" class="flt-btn" data-flt="consume">消耗</button>'
-        '<button type="button" class="flt-btn" data-flt="unknown">未识别</button>'
+        '<button type="button" class="flt-btn active" data-flt="all" aria-pressed="true">全部</button>'
+        '<button type="button" class="flt-btn" data-flt="consume" aria-pressed="false">消耗</button>'
+        '<button type="button" class="flt-btn" data-flt="unknown" aria-pressed="false">未识别</button>'
         + cal_btn +
         '</div>'
     )
@@ -336,28 +339,36 @@ def _conf_for(block, analyses: list) -> float:
     return max(confs) if confs else float(block.get("confidence") or 0)
 
 
-def _label_box(saved: dict | None, dom_proc: str = "", dom_title: str = "") -> str:
+def _label_box(saved: dict | None, dom_proc: str = "", dom_title: str = "",
+               is_multi: bool = False) -> str:
     saved = saved or {}
     exp_cat = (saved.get("expected_category") or "").strip()
     exp_ot = saved.get("expected_on_task")
     note = saved.get("note") or ""
-    default_kw = golden._extract_keyword(dom_title)
+    # 只有浏览器或 volatile 多用途软件才默认预填标题关键词；独立软件默认留空匹配整款软件
+    default_kw = golden._extract_keyword(dom_title) if is_multi else ""
     proc_hint = f"适用进程：{_esc(dom_proc)}" if dom_proc else "留空则匹配整款软件"
 
     cat_btns = []
     for cat in golden.VALID_CATEGORIES:
-        cls = "lbl-btn active" if exp_cat == cat else "lbl-btn"
+        active = (exp_cat == cat)
+        cls = "lbl-btn active" if active else "lbl-btn"
         cat_btns.append(
-            f'<button type="button" class="{cls}" data-val="{cat}">'
+            f'<button type="button" class="{cls}" data-val="{cat}"'
+            f' aria-pressed="{"true" if active else "false"}">'
             f'{aggregate.label(cat)}</button>'
         )
     cat_btns.append('<button type="button" class="lbl-btn clear" data-val="">清除</button>')
+    cat_btns.append('<button type="button" class="lbl-btn lbl-undo hidden">撤销</button>')
 
     ot_opts = [("true", "是", exp_ot is True), ("false", "否", exp_ot is False), ("null", "不标", exp_ot is None)]
     ot_btns = []
     for val, txt, active in ot_opts:
         cls = "lbl-ot active" if active else "lbl-ot"
-        ot_btns.append(f'<button type="button" class="{cls}" data-ot="{val}">{txt}</button>')
+        ot_btns.append(
+            f'<button type="button" class="{cls}" data-ot="{val}"'
+            f' aria-pressed="{"true" if active else "false"}">{txt}</button>'
+        )
 
     return (
         '<div class="lbl-box">'
@@ -375,7 +386,7 @@ def _label_box(saved: dict | None, dom_proc: str = "", dom_title: str = "") -> s
         + '</div>'
         '<div class="lbl-row">'
         + f'<input class="lbl-note" type="text" value="{_esc(note)}" placeholder="备注（可选，回车保存）">'
-        '<span class="lbl-msg"></span></div></div>'
+        '<span class="lbl-msg" aria-live="polite"></span></div></div>'
     )
 
 
@@ -388,12 +399,12 @@ def _blocks(d: dict, existing: dict[str, dict] | None = None,
         cat = b["category"]
         if cat == "gap":
             out.append(
-                '<details class="row" data-gap="1" data-cat="gap"><summary>'
+                '<div class="row row-gap" data-gap="1" data-cat="gap">'
                 f'<span class="t">{_hm(b["start_ts"])}–{_hm(b["end_ts"])}</span>'
                 f'<i class="sw" style="background:{aggregate.color("gap")}"></i>'
                 '<span class="what"><b>未采集</b><span>这段时间没有数据（空闲或程序未运行）</span></span>'
                 f'<span class="d">{aggregate.fmt_duration((b["end_ts"] - b["start_ts"]) / 60)}</span>'
-                '<span></span></summary></details>')
+                '<span></span></div>')
             continue
 
         ev_text = _evidence(b, d["analyses"])
@@ -425,7 +436,7 @@ def _blocks(d: dict, existing: dict[str, dict] | None = None,
                 ts_txt = f'截图 {_hm(b["shot_ts"])} · ' if b.get("shot_ts") else "截图 · "
                 cap = (f'<p class="shot-cap">'
                        f'{ts_txt}{_esc(shot_proc or "未知窗口")}{warn}</p>')
-            img = f'<img src="../{_esc(shot_ref)}" alt="证据截图" loading="lazy">{cap}'
+            img = f'<img src="../{_esc(shot_ref)}" alt="证据截图" loading="lazy" tabindex="0">{cap}'
         elif shot_ref:
             img = '<div class="none">截图已按保留策略清理</div>'
         else:
@@ -434,18 +445,20 @@ def _blocks(d: dict, existing: dict[str, dict] | None = None,
         exp_cat = (saved.get("expected_category") or "").strip() if saved else ""
         tag_html = ""
         lbl_box = ""
-        attrs = f' data-cat="{_esc(cat)}"'
+        attrs = f' data-cat="{_esc(cat)}" data-orig-cat="{_esc(cat)}"'
         if enable_labeling:
             tag_cls = " show" if exp_cat else ""
             tag_txt = f"已校准·{aggregate.label(exp_cat)}" if exp_cat else ""
             tag_html = f'<em class="lbl-tag{tag_cls}">{_esc(tag_txt)}</em>'
             dom_proc = (b.get("dom_proc") or "").strip()
             dom_title = (b.get("dom_title") or "").strip()
-            lbl_box = _label_box(saved, dom_proc=dom_proc, dom_title=dom_title)
-            is_vol = "1" if (ruleset is not None and dom_proc and ruleset.is_volatile(dom_proc)) else "0"
+            is_multi = bool(ruleset is not None and dom_proc and ruleset.is_multi_purpose(dom_proc))
+            lbl_box = _label_box(saved, dom_proc=dom_proc, dom_title=dom_title, is_multi=is_multi)
+            is_vol = "1" if is_multi else "0"
             attrs = (
                 f' data-day="{_esc(day)}" data-start="{int(b["start_ts"])}"'
                 f' data-end="{int(b["end_ts"])}" data-cat="{_esc(cat)}"'
+                f' data-orig-cat="{_esc(cat)}"'
                 f' data-act="{_esc(b.get("activity") or "")}" data-conf="{conf_val:.2f}"'
                 f' data-proc="{_esc(dom_proc)}" data-title="{_esc(dom_title)}" data-vol="{is_vol}"'
             )
@@ -473,7 +486,7 @@ def _label_toolbar_html(count: int) -> str:
         '<div class="lbl-bar" id="lblBar">'
         '<div class="lbl-bar-left">'
         '<span class="lbl-dot"></span>'
-        '<span id="lblStatus">正在检测本地服务…</span>'
+        '<span id="lblStatus" aria-live="polite">正在检测本地服务…</span>'
         f'<span id="lblCount">已校准 {count} 段</span>'
         '</div>'
         '<div class="lbl-bar-right">'
@@ -485,7 +498,7 @@ def _label_toolbar_html(count: int) -> str:
     )
 
 
-def _label_script_html(day: str, port: int) -> str:
+def _label_script_html(day: str, port: int, token: str = "") -> str:
     cat_map = {c: aggregate.label(c) for c in golden.VALID_CATEGORIES}
     color_map = {c: aggregate.color(c) for c in golden.VALID_CATEGORIES}
     # 注意：template.html 使用 string.Template 渲染，此 JS 片段内不要出现美元符号
@@ -496,6 +509,8 @@ def _label_script_html(day: str, port: int) -> str:
         f"  var API = {json.dumps(f'http://127.0.0.1:{int(port)}/api/golden')};\n"
         f"  var RERENDER = {json.dumps(f'http://127.0.0.1:{int(port)}/api/rerender')};\n"
         f"  var HEALTH = {json.dumps(f'http://127.0.0.1:{int(port)}/api/health')};\n"
+        f"  var TOKEN = {json.dumps(token)};\n"
+        f"  var TOKEN_HDR = {json.dumps(TOKEN_HEADER)};\n"
         f"  var STORE_KEY = 'focuspet_golden_' + DAY;\n"
         f"  var LABELS = {json.dumps(cat_map, ensure_ascii=False)};\n"
         f"  var COLORS = {json.dumps(color_map, ensure_ascii=False)};\n"
@@ -508,6 +523,12 @@ def _label_script_html(day: str, port: int) -> str:
   var exportBtn = document.getElementById('lblExportBtn');
   var isOnline = false;
 
+  function authHeaders(jsonBody){
+    var h = {};
+    if(jsonBody) h['Content-Type'] = 'application/json';
+    if(TOKEN) h[TOKEN_HDR] = TOKEN;
+    return h;
+  }
   function readLocal(){
     try { return JSON.parse(localStorage.getItem(STORE_KEY) || '{}') || {}; }
     catch(e){ return {}; }
@@ -548,12 +569,16 @@ def _label_script_html(day: str, port: int) -> str:
     var cat = (st && st.expected_category) ? st.expected_category : '';
     var ot = (st && (st.expected_on_task === true || st.expected_on_task === false)) ? String(st.expected_on_task) : 'null';
     var note = (st && st.note) ? st.note : '';
-    row.querySelectorAll('.lbl-btn').forEach(function(b){
+    row.querySelectorAll('.lbl-btn:not(.clear):not(.lbl-undo)').forEach(function(b){
       var v = b.getAttribute('data-val') || '';
-      b.classList.toggle('active', v !== '' && v === cat);
+      var on = (v !== '' && v === cat);
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-pressed', on ? 'true' : 'false');
     });
     row.querySelectorAll('.lbl-ot').forEach(function(b){
-      b.classList.toggle('active', b.getAttribute('data-ot') === ot);
+      var on = (b.getAttribute('data-ot') === ot);
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-pressed', on ? 'true' : 'false');
     });
     var ruleEl = row.querySelector('.lbl-rule');
     if(ruleEl && typeof st.remember_rule === 'boolean') ruleEl.checked = st.remember_rule;
@@ -576,6 +601,13 @@ def _label_script_html(day: str, port: int) -> str:
         tag.classList.remove('show');
       }
     }
+    var undoBtn = row.querySelector('.lbl-undo');
+    if(undoBtn){
+      var orig = row.getAttribute('data-orig-cat') || '';
+      var curCat = row.getAttribute('data-cat') || '';
+      undoBtn.classList.toggle('hidden', !orig || curCat === orig);
+    }
+    if(typeof window.__focuspetApplyFilter === 'function') window.__focuspetApplyFilter();
   }
   function refreshCount(){
     var n = 0;
@@ -628,58 +660,80 @@ def _label_script_html(day: str, port: int) -> str:
     el.textContent = text;
     el.className = 'lbl-msg ' + (cls || '');
   }
-  function saveRow(row){
+  function updateRowHeading(row, cat){
+    var catTitle = row.querySelector('summary .what > b');
+    var sw = row.querySelector('summary .sw');
+    if(catTitle) catTitle.textContent = LABELS[cat] || cat;
+    if(sw && COLORS[cat]) sw.style.background = COLORS[cat];
+    row.setAttribute('data-cat', cat);
+  }
+  function saveRow(row, opts){
+    opts = opts || {};
     syncKwVisibility(row);
     var st = rowState(row);
+    var ruleEl = row.querySelector('.lbl-rule');
+    var exEl = row.querySelector('.lbl-exempt');
+    if(opts.clearAll){
+      st.expected_category = '';
+      st.remember_rule = false;
+      st.rule_exempt = false;
+      if(ruleEl) ruleEl.checked = false;
+      if(exEl) exEl.checked = false;
+    }
     if((st.remember_rule || st.rule_exempt) && !st.expected_category){
       var curCat = (row.getAttribute('data-cat') || '').trim();
       if(curCat && curCat !== 'unknown' && curCat !== 'gap'){
         st.expected_category = curCat;
       } else {
+        if(ruleEl) ruleEl.checked = false;
+        if(exEl) exEl.checked = false;
+        syncKwVisibility(row);
         setRowMsg(row, '请先点选上面一个分类再记住规则', 'warn');
         return;
       }
     }
     if(st.remember_rule && row.getAttribute('data-vol') === '1' && !st.rule_keyword){
       if(!confirm((row.getAttribute('data-proc') || '该软件') + '在不同场景下用途不同，当前匹配关键词为空，记住后会按整款软件生效。确定吗？')){
-        var ruleEl = row.querySelector('.lbl-rule');
         if(ruleEl) ruleEl.checked = false;
         st.remember_rule = false;
         syncKwVisibility(row);
       }
     }
+    var seq = (row._seq || 0) + 1;
+    row._seq = seq;
     var k = keyOf(row);
     var local = readLocal();
     var item = payloadOf(row, st);
     item.pending = true;
+    item._seq = seq;
     local[k] = item;
     writeLocal(local);
     applyRow(row, st);
     refreshCount();
     fetch(API, {
       method: 'POST',
-      headers: {'Content-Type': 'application/json'},
+      headers: authHeaders(true),
       body: JSON.stringify(item)
     }).then(function(r){ return r.json(); }).then(function(res){
+      if(row._seq !== seq) return; // 丢弃乱序返回的旧响应
       if(res && res.ok){
         var cur = readLocal();
-        if(cur[k]) cur[k].pending = false;
+        if(cur[k] && cur[k]._seq === seq) cur[k].pending = false;
         writeLocal(cur);
         setOnline(true);
         if(res.db_updated && st.expected_category){
-          var catTitle = row.querySelector('summary .what > b');
-          var sw = row.querySelector('summary .sw');
-          if(catTitle) catTitle.textContent = LABELS[st.expected_category] || st.expected_category;
-          if(sw && COLORS[st.expected_category]) sw.style.background = COLORS[st.expected_category];
-          row.setAttribute('data-cat', st.expected_category);
+          updateRowHeading(row, st.expected_category);
           if(rerenderBtn) rerenderBtn.classList.remove('hidden');
         }
+        applyRow(row, st);
         if(res.rule_saved && res.db_updated){
           setRowMsg(row, '已修正账单并记住本机规则', 'ok');
         } else if(res.rule_saved){
           setRowMsg(row, '已记住本机规则（后续即生效）', 'ok');
         } else if(res.db_updated){
           setRowMsg(row, '已修正本段分类，可点上方「刷新整页汇总」', 'ok');
+        } else if(fixDbEl && fixDbEl.checked && st.expected_category){
+          setRowMsg(row, '已保存本机偏好（原时段边界已变化，未直接改写账单）', 'warn');
         } else {
           setRowMsg(row, st.expected_category ? '已保存到本机偏好' : '已清除校准', 'ok');
         }
@@ -688,6 +742,7 @@ def _label_script_html(day: str, port: int) -> str:
         setRowMsg(row, '保存失败，已暂存浏览器', 'warn');
       }
     }).catch(function(){
+      if(row._seq !== seq) return;
       setOnline(false);
       setRowMsg(row, '本地服务未运行，已暂存浏览器', 'warn');
       refreshCount();
@@ -695,21 +750,24 @@ def _label_script_html(day: str, port: int) -> str:
   }
   function syncPending(){
     var local = readLocal();
-    var items = [];
+    var entries = [];
     Object.keys(local).forEach(function(k){
-      if(local[k] && local[k].pending) items.push(local[k]);
+      if(local[k] && local[k].pending) entries.push({k: k, seq: local[k]._seq || 0, item: local[k]});
     });
-    if(!items.length) return Promise.resolve(true);
+    if(!entries.length) return Promise.resolve(true);
     return fetch(API, {
       method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({items: items})
+      headers: authHeaders(true),
+      body: JSON.stringify({items: entries.map(function(e){ return e.item; })})
     }).then(function(r){ return r.json(); }).then(function(res){
       if(res && res.ok){
         var cur = readLocal();
-        Object.keys(cur).forEach(function(k){ if(cur[k]) cur[k].pending = false; });
+        entries.forEach(function(e){
+          if(cur[e.k] && (cur[e.k]._seq || 0) === e.seq) cur[e.k].pending = false;
+        });
         writeLocal(cur);
-        setOnline(true, '已同步 ' + items.length + ' 条本地偏好');
+        if(res.db_updated && rerenderBtn) rerenderBtn.classList.remove('hidden');
+        setOnline(true, '已同步 ' + entries.length + ' 条本地偏好');
         refreshCount();
         return true;
       }
@@ -721,15 +779,26 @@ def _label_script_html(day: str, port: int) -> str:
   }
 
   document.querySelectorAll('details.row[data-start]').forEach(function(row){
-    row.querySelectorAll('.lbl-btn').forEach(function(btn){
+    row.querySelectorAll('.lbl-btn:not(.lbl-undo)').forEach(function(btn){
       btn.addEventListener('click', function(){
         var val = btn.getAttribute('data-val') || '';
-        row.querySelectorAll('.lbl-btn').forEach(function(b){
+        row.querySelectorAll('.lbl-btn:not(.clear):not(.lbl-undo)').forEach(function(b){
           b.classList.toggle('active', val !== '' && b === btn);
+        });
+        saveRow(row, {clearAll: val === ''});
+      });
+    });
+    var undoBtn = row.querySelector('.lbl-undo');
+    if(undoBtn){
+      undoBtn.addEventListener('click', function(){
+        var orig = row.getAttribute('data-orig-cat') || '';
+        if(!orig) return;
+        row.querySelectorAll('.lbl-btn:not(.clear):not(.lbl-undo)').forEach(function(b){
+          b.classList.toggle('active', b.getAttribute('data-val') === orig);
         });
         saveRow(row);
       });
-    });
+    }
     row.querySelectorAll('.lbl-ot').forEach(function(btn){
       btn.addEventListener('click', function(){
         row.querySelectorAll('.lbl-ot').forEach(function(b){ b.classList.remove('active'); });
@@ -770,10 +839,12 @@ def _label_script_html(day: str, port: int) -> str:
     rerenderBtn.addEventListener('click', function(){
       rerenderBtn.disabled = true;
       rerenderBtn.textContent = '正在刷新…';
-      fetch(RERENDER, {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({day: DAY})
+      syncPending().then(function(){
+        return fetch(RERENDER, {
+          method: 'POST',
+          headers: authHeaders(true),
+          body: JSON.stringify({day: DAY})
+        });
       }).then(function(r){ return r.json(); }).then(function(res){
         if(res && res.ok){
           window.location.reload();
@@ -802,15 +873,16 @@ def _label_script_html(day: str, port: int) -> str:
         }
       });
       var blob = new Blob([JSON.stringify({day: DAY, items: items}, null, 2)], {type: 'application/json'});
+      var url = URL.createObjectURL(blob);
       var a = document.createElement('a');
-      a.href = URL.createObjectURL(blob);
+      a.href = url;
       a.download = 'focuspet-prefs-' + DAY + '.json';
       a.click();
-      URL.revokeObjectURL(a.href);
+      setTimeout(function(){ URL.revokeObjectURL(url); }, 1000);
     });
   }
 
-  // 初始化：先恢复本地暂存，再尝试连本地服务同步并回填最新数据
+  // 初始化：先恢复本地暂存，再尝试连本地服务同步并对齐服务端状态
   var cached = readLocal();
   document.querySelectorAll('details.row[data-start]').forEach(function(row){
     var k = keyOf(row);
@@ -818,20 +890,24 @@ def _label_script_html(day: str, port: int) -> str:
   });
   refreshCount();
 
-  fetch(HEALTH).then(function(r){ return r.json(); }).then(function(h){
+  fetch(HEALTH, {headers: authHeaders(false)}).then(function(r){ return r.json(); }).then(function(h){
     if(!h || !h.ok) throw new Error('bad');
     return syncPending().then(function(){
-      return fetch(API.replace('/api/golden', '/api/golden?day=' + encodeURIComponent(DAY)));
+      return fetch(API.replace('/api/golden', '/api/golden?day=' + encodeURIComponent(DAY)), {headers: authHeaders(false)});
     }).then(function(r){ return r.json(); }).then(function(res){
       if(res && res.ok && res.labels){
         var cur = readLocal();
         document.querySelectorAll('details.row[data-start]').forEach(function(row){
           var k = keyOf(row);
           if(res.labels[k]){
-            applyRow(row, res.labels[k]);
-            var item = payloadOf(row, res.labels[k]);
+            var merged = Object.assign({}, cur[k] || {}, res.labels[k]);
+            applyRow(row, merged);
+            var item = payloadOf(row, merged);
             item.pending = false;
             cur[k] = item;
+          } else if(cur[k] && !cur[k].pending){
+            delete cur[k];
+            applyRow(row, {expected_category: '', expected_on_task: null, note: ''});
           }
         });
         writeLocal(cur);
@@ -850,7 +926,7 @@ def _label_script_html(day: str, port: int) -> str:
 
 def render_day(cfg: dict, store, day: str | None = None,
                open_browser: bool | None = None, out_name: str | None = None,
-               enable_labeling: bool | None = None) -> Path:
+               enable_labeling: bool | None = None, ruleset=None) -> Path:
     day = day or day_of(time.time())
     d = collect(store, day)
     m = d["metrics"]
@@ -858,6 +934,7 @@ def render_day(cfg: dict, store, day: str | None = None,
         enable_labeling = (out_name != "demo.html")
     existing = golden.day_labels(day) if enable_labeling else {}
     port = int(cfg.get("report", {}).get("label_port", 18923))
+    token = get_label_token(store) if enable_labeling else ""
 
     if not d["blocks"]:
         if d["samples"]:
@@ -877,7 +954,7 @@ def render_day(cfg: dict, store, day: str | None = None,
                    f"（没声明目标，专注不参与统计）")
 
     from ..analyze.rules import RuleSet
-    rs = RuleSet() if enable_labeling else None
+    rs = ruleset if ruleset is not None else (RuleSet() if enable_labeling else None)
     is_demo = (out_name == "demo.html")
     date_cn = time.strftime("%Y 年 %m 月 %d 日", time.strptime(day, "%Y-%m-%d"))
     tracked_txt = aggregate.fmt_duration(m["total_minutes"])
@@ -906,16 +983,14 @@ def render_day(cfg: dict, store, day: str | None = None,
         suggestion=_esc(aggregate.suggestion(m)),
         version=_esc(cfg["app"].get("version", "0.2.0")),
         footer_right=f"生成于 {time.strftime('%H:%M')} · {d['samples']} 条采样",
-        label_script=_label_script_html(day, port) if enable_labeling else "",
+        label_script=_label_script_html(day, port, token=token) if enable_labeling else "",
     )
 
-    # 一天只有一个文件：文件名就是日期，重复生成直接覆盖（先写临时文件再替换，
-    # 这样浏览器不会读到写了一半的页面）。
     folder = Path(config.REPORTS)
     folder.mkdir(parents=True, exist_ok=True)
     name = out_name or f"{day}.html"
     path = folder / name
-    tmp = folder / f".{name}.tmp"
+    tmp = folder / f".{name}.{os.getpid()}.{threading.get_ident()}.tmp"
     tmp.write_text(out, encoding="utf-8")
     os.replace(tmp, path)
     log.info("日报已生成：%s（%d 字节，覆盖同日旧版）", path, path.stat().st_size)

@@ -2,6 +2,7 @@
 """偏好设置面板（配置项严控在 20 项内，保存后热更新运行态组件）。"""
 from __future__ import annotations
 
+import copy
 import os
 import time
 from pathlib import Path
@@ -9,27 +10,33 @@ from pathlib import Path
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                                QDoubleSpinBox, QFormLayout, QGroupBox,
                                QHBoxLayout, QLabel, QMessageBox, QPushButton,
-                               QSpinBox, QVBoxLayout)
+                               QScrollArea, QSpinBox, QVBoxLayout, QWidget)
 
 from .. import config, maintenance
 from ..analyze import vlm
 from .theme import APP_STYLE
 
 PRIVACY = [("masked", "脱敏上云（裁掉任务栏后发给「你配置的」模型）"),
-           ("local", "全本地（只发给本机 Ollama，不出本机）"),
-           ("meta_only", "只记元数据（完全不截图）")]
+           ("local", "全本地（仅允许本机 Ollama，硬拦截任何外部地址）"),
+           ("meta_only", "只记元数据（绝不截图、不调外部模型）")]
 
 
 def _network_state(cfg: dict, mode: str) -> str:
-    """把「到底联不联网」说清楚。"""
+    """把「到底联不联网」按真实代码逻辑说清楚。"""
     if mode == "meta_only":
-        return "当前：绝不截图；只把窗口标题发给模型（未配置模型则完全不联网）"
+        return "当前：绝不截图、不调用外部模型，完全不联网"
+    endpoint = str(cfg["analyze"].get("endpoint") or "").strip()
+    model = str(cfg["analyze"].get("model") or "").strip()
     if mode == "local":
-        return "当前：截图只在本地；仅配置了本地模型地址时连接本机"
-    if not vlm.enabled(cfg):
-        return "当前：不联网 —— 未配置视觉模型，截图和标题只留在本机"
-    endpoint = cfg["analyze"].get("endpoint") or ""
-    model = cfg["analyze"].get("model") or ""
+        if endpoint and vlm.is_local_endpoint(endpoint) and model:
+            return f"当前：全本地模式 —— 仅连接本机 {endpoint}（{model}），绝不出本机"
+        if endpoint and not vlm.is_local_endpoint(endpoint):
+            return f"当前：全本地模式已拦断云端地址（{endpoint}），现在完全不出本机"
+        return "当前：全本地模式 —— 未配置本机模型地址，完全不联网"
+    test_cfg = copy.deepcopy(cfg)
+    test_cfg["privacy"]["mode"] = mode
+    if not vlm.enabled(test_cfg):
+        return "当前：不联网 —— 未配置视觉模型或未设置 Key，截图和标题只留在本机"
     return f"当前：会发送到 {endpoint}（{model}）—— 裁掉任务栏后的截图 + 窗口标题"
 
 
@@ -159,14 +166,26 @@ class SettingsDialog(QDialog):
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
 
+        content = QWidget()
+        content.setStyleSheet("background:transparent;")
+        c_lay = QVBoxLayout(content)
+        c_lay.setContentsMargins(0, 0, 4, 0)
+        c_lay.setSpacing(12)
+        c_lay.addWidget(privacy_box)
+        c_lay.addWidget(judge_box)
+        c_lay.addWidget(data_box)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(content)
+
         box = QVBoxLayout(self)
         box.setContentsMargins(18, 16, 18, 16)
         box.setSpacing(12)
-        box.addWidget(privacy_box)
-        box.addWidget(judge_box)
-        box.addWidget(data_box)
+        box.addWidget(scroll, 1)
         box.addWidget(hint)
         box.addWidget(buttons)
+        self.resize(560, 740)
 
     def _refresh_net_hint(self) -> None:
         self.lbl_net.setText(_network_state(self.cfg, self.privacy.currentData()))
@@ -193,10 +212,25 @@ class SettingsDialog(QDialog):
             QMessageBox.warning(self, "打不开", f"{root}\n{exc}")
 
     def _cleanup_now(self) -> None:
-        self._sync_retention()
+        shots_d = self.shot_days.value()
+        samples_d = self.sample_days.value()
+        if QMessageBox.question(
+            self,
+            "确认立即清理",
+            f"将按当前输入值永久清理超过 {shots_d} 天的截图与超过 {samples_d} 天的明细"
+            "（不会影响历史时间块与汇总报表）。确定吗？",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        ) != QMessageBox.Yes:
+            return
+        # 使用临时副本清理，不提前污染内存中的 self.cfg（点取消时保持原配置）
+        tmp_cfg = copy.deepcopy(self.cfg)
+        tmp_cfg["retention"]["shots_days"] = shots_d
+        tmp_cfg["retention"]["samples_days"] = samples_d
+        tmp_cfg["retention"]["auto_clean"] = self.auto_clean.isChecked()
         store = getattr(self.app, "store", None) if self.app is not None else None
         try:
-            res = maintenance.clean_all(self.cfg, store=store)
+            res = maintenance.clean_all(tmp_cfg, store=store)
         except Exception as exc:
             QMessageBox.warning(self, "清理失败", str(exc))
             return

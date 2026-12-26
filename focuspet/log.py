@@ -34,9 +34,12 @@ def setup(verbose: bool = False) -> None:
         fh.setFormatter(logging.Formatter(_FMT, _DATEFMT))
         root.addHandler(fh)
 
-    sh = logging.StreamHandler(sys.stdout)
-    sh.setFormatter(logging.Formatter(_FMT, _DATEFMT))
-    root.addHandler(sh)
+    if sys.stdout is not None:
+        sh = logging.StreamHandler(sys.stdout)
+        sh.setFormatter(logging.Formatter(_FMT, _DATEFMT))
+        root.addHandler(sh)
+    elif not root.handlers:
+        root.addHandler(logging.NullHandler())
 
 
 def get(name: str) -> logging.Logger:
@@ -47,6 +50,8 @@ def get(name: str) -> logging.Logger:
 
 def heartbeat() -> None:
     """看门狗靠这个文件判断进程是否还活着（每 tick 写一次）。"""
+    if os.environ.get("FOCUSPET_NO_FILE_LOG") == "1" or "unittest" in sys.modules:
+        return
     try:
         config.HEARTBEAT.write_text(str(int(time.time())), encoding="utf-8")
     except OSError:

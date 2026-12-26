@@ -313,7 +313,7 @@ class ControlPanel(QWidget):
                 gk = goal["kind"] if "kind" in goal.keys() else "auto"
                 suffix = "" if gk == "auto" else f"（{goalkind.label(gk)}）"
                 self.lbl_goal.setText(f"今日目标：{goal['text']}{suffix}")
-                self.lbl_goal.setProperty("empty", "false")
+                new_empty = "false"
                 idx = self.goal_kind.findData(gk)
                 if idx >= 0 and self.goal_kind.currentIndex() != idx:
                     self.goal_kind.blockSignals(True)
@@ -321,8 +321,10 @@ class ControlPanel(QWidget):
                     self.goal_kind.blockSignals(False)
             else:
                 self.lbl_goal.setText("尚未声明今日目标，当前只统计时长")
-                self.lbl_goal.setProperty("empty", "true")
-            _repolish(self.lbl_goal)
+                new_empty = "true"
+            if self.lbl_goal.property("empty") != new_empty:
+                self.lbl_goal.setProperty("empty", new_empty)
+                _repolish(self.lbl_goal)
 
             if goal:
                 self.btn_carry.hide()
@@ -365,8 +367,7 @@ class ControlPanel(QWidget):
                 self.lbl_live.hide()
 
             self.btn_pause.setText("继续采集" if self.app.paused else "暂停采集")
-            if not self.app.paused:
-                self.chk_autostart.setChecked(autostart.is_installed())
+            self.chk_autostart.setChecked(autostart.is_installed())
         except Exception:
             log.debug("刷新面板失败", exc_info=True)
 
@@ -459,7 +460,7 @@ class ControlPanel(QWidget):
         from ..report.render import render_day
         try:
             path = render_day(self.app.cfg, self.app.store, day_of(time.time()),
-                              open_browser=False)
+                              open_browser=False, ruleset=getattr(self.app, "rules", None))
             self._after_render(path, "日报")
         except Exception as exc:
             QMessageBox.warning(self, "生成失败", str(exc))

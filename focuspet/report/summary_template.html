@@ -10,7 +10,7 @@
     --ink:#171B21; --sub:#434C59; --muted:#596370;
     --line:#DFE3DE; --line-strong:#C2C9C1;
     --navy:#1B4965; --amber:#9A3F08;
-    --bar-focus:#1B4965; --bar-cons:#D97724;
+    --bar-focus:#1B4965; --bar-cons:#C86416;
     --fs-1:12px; --fs-2:14px; --fs-3:18px; --fs-4:26px;
   }
   *{box-sizing:border-box}
@@ -80,20 +80,26 @@
     padding:20px 22px;
   }
 
-  /* ---------- 柱状图（纯平无渐变、无网格斜纹） ---------- */
+  /* ---------- 柱状图（柱脚直贴基线，日期标签位于基线下方） ---------- */
   .chart{
-    display:flex; align-items:flex-end; gap:6px; height:196px;
-    padding:12px 4px 0; border-bottom:1px solid var(--line);
-    background:#FAFBF9;
+    display:flex; align-items:flex-end; gap:6px;
+    padding:12px 4px 0; background:#FAFBF9; border-radius:6px;
   }
-  .col{flex:1; min-width:0; display:flex; flex-direction:column; align-items:center; height:100%}
-  .bar{flex:1; width:100%; max-width:40px; display:flex; flex-direction:column-reverse; gap:2px}
+  .col{flex:1; min-width:0; display:flex; flex-direction:column; align-items:center}
+  .bar{
+    height:176px; width:100%; max-width:40px;
+    display:flex; flex-direction:column-reverse; gap:2px;
+    border-bottom:1px solid var(--line); padding-bottom:0;
+  }
   .seg{width:100%; border-radius:3px 3px 0 0; transition:opacity .12s}
   .col:hover .seg{opacity:.85}
   .seg.focus{background:var(--bar-focus)}
   .seg.cons{background:var(--bar-cons)}
   .col.empty .seg{background:#E6E9E4}
-  .lbl{font-size:var(--fs-1); color:var(--muted); padding-top:7px; font-variant-numeric:tabular-nums}
+  .lbl{
+    font-size:var(--fs-1); color:var(--muted); padding:7px 0 4px;
+    font-variant-numeric:tabular-nums; line-height:1.2; white-space:nowrap;
+  }
   .chart-legend{
     display:flex; flex-wrap:wrap; gap:16px; margin-top:12px;
     font-size:var(--fs-1); color:var(--sub);
@@ -113,7 +119,7 @@
   .cat .track i{display:block; height:100%; border-radius:4px}
   .cat .val{text-align:right; color:var(--sub); font-size:var(--fs-1); font-variant-numeric:tabular-nums; white-space:nowrap}
 
-  /* ---------- 逐日明细表 ---------- */
+  /* ---------- 逐日明细表（数值列右对齐） ---------- */
   .table-wrap{overflow-x:auto}
   table{width:100%; border-collapse:collapse; font-size:var(--fs-2)}
   th{
@@ -121,6 +127,7 @@
     background:var(--surface-alt); border-bottom:1px solid var(--line); padding:9px 12px;
     white-space:nowrap;
   }
+  th:not(:first-child),td:not(:first-child){text-align:right}
   td{
     padding:10px 12px; border-bottom:1px solid var(--line); color:var(--sub);
     font-variant-numeric:tabular-nums; white-space:nowrap;
@@ -156,7 +163,8 @@
     .metric:nth-child(even){border-left:1px solid var(--line)}
     .metric:last-child:nth-child(odd){grid-column:1 / -1}
     .cat{grid-template-columns:92px minmax(0,1fr) 82px; gap:10px}
-    .chart{gap:3px}
+    .chart{gap:2px}
+    .chart.is-month .col:not(:first-child):not(:last-child):not(:nth-child(5n)) .lbl{visibility:hidden}
   }
 </style>
 </head>
@@ -183,10 +191,10 @@
   <section class="block-sec">
     <h2>每天的样子</h2>
     <div class="ledger-box">
-      <div class="chart">$chart</div>
+      <div class="chart $chart_cls">$chart</div>
       <div class="chart-legend">
         <span><i class="sw" style="background:#1B4965"></i>专注</span>
-        <span><i class="sw" style="background:#D97724"></i>消耗</span>
+        <span><i class="sw" style="background:#C86416"></i>消耗</span>
         <span class="note">柱高按当周期最长一天归一</span>
       </div>
     </div>

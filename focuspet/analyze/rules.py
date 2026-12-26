@@ -23,6 +23,22 @@ log = get("rules")
 
 _USER_LOCK = threading.Lock()
 
+# 常见浏览器进程（多标签多用途，与 volatile 列表统一作为多用途软件处理）
+BROWSERS = {
+    "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe",
+    "opera.exe", "arc.exe", "vivaldi.exe", "360chrome.exe",
+}
+
+
+def extract_keyword(title: str) -> str:
+    """从窗口标题提取适合作为 title_contains 的稳定片段（全项目单一实现）。"""
+    t = re.sub(r"\s*和另外\s*\d+\s*个页面", "", (title or "").strip())
+    for sep in (" - ", " · ", " — ", " | "):
+        if sep in t:
+            t = t.split(sep)[0].strip()
+            break
+    return t.strip()[:16]
+
 
 @dataclass(frozen=True)
 class Hit:
@@ -183,12 +199,10 @@ class RuleSet:
                     existing.append(item)
                     existing_keys.add(key)
                     added += 1
-                self._write_user_yaml_unlocked(existing)
-
-            clean_default = dict(default_data)
-            clean_default["rules"] = kept
-            _write_yaml_atomic(self.path, clean_default)
-            log.info("已将旧版 %d 条手动纠错规则迁入本地个人规则文件（%s）", added, self.user_path)
+                if added:
+                    self._write_user_yaml_unlocked(existing)
+                    log.info("已将旧版 %d 条手动纠错规则迁入本地个人规则文件（%s）", added, self.user_path)
+            # 严禁回写仓库默认 rules.yaml，仅在内存中忽略旧 learned_* 条目
         except Exception:
             log.warning("迁移旧版手动规则失败，暂保留原规则列表", exc_info=True)
 
@@ -222,6 +236,32 @@ class RuleSet:
     def is_volatile(self, proc: str) -> bool:
         """这个进程的内容是不是「每批都可能不一样」，需要模型看画面。"""
         return _norm(proc) in self.volatile
+
+    def is_multi_purpose(self, proc: str) -> bool:
+        """浏览器或 volatile 多用途软件：记住规则与临时豁免默认应绑定标题关键词。"""
+        p = _norm(proc)
+        return p in self.volatile or p in BROWSERS
+
+    def classify_default_only(self, proc: str, title: str, parent: str = "") -> Hit:
+        """仅使用仓库默认规则分类（绝不读取个人习惯规则，供云端上下文隔离使用）。"""
+        p, t, par = _norm(proc), _norm(title), _norm(parent)
+        default_best: Hit | None = None
+        for rule in self.rules:
+            if not _match_rule(rule, p, t, par):
+                continue
+            then = rule["then"]
+            hit = Hit(
+                rule_id=rule.get("id", "?"),
+                category=then.get("category", "unknown"),
+                weight=float(then.get("weight", 0.5)),
+                activity=then.get("activity", ""),
+                exempt=bool(then.get("exempt", False)),
+                sensitive=bool(then.get("sensitive", False)),
+                source="default",
+            )
+            if default_best is None or hit.weight > default_best.weight:
+                default_best = hit
+        return default_best or UNKNOWN
 
     def classify(self, proc: str, title: str, parent: str = "") -> Hit:
         p, t, par = _norm(proc), _norm(title), _norm(parent)

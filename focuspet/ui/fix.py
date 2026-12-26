@@ -220,6 +220,7 @@ class FixDialog(QDialog):
         ]
         self._blocks = rows[:80]
         self.table.setRowCount(len(self._blocks))
+        rs = self._ruleset()
         for i, b in enumerate(self._blocks):
             proc, title, _ = self.app.store.dominant_window(b["start_ts"], b["end_ts"])
             self.table.setItem(i, 0, _readonly_item(
@@ -237,7 +238,9 @@ class FixDialog(QDialog):
             combo.setCurrentIndex(idx if idx >= 0 else 0)
             self.table.setCellWidget(i, 4, combo)
 
-            kw_item = QTableWidgetItem(_rule_keyword(title))
+            # 仅浏览器或 volatile 多用途软件预填标题关键词；独立软件默认留空匹配整款软件
+            default_kw = _rule_keyword(title) if (proc and rs.is_multi_purpose(proc)) else ""
+            kw_item = QTableWidgetItem(default_kw)
             self.table.setItem(i, 5, kw_item)
 
             wrap_rule, chk_rule = _center_check(False)
@@ -246,6 +249,8 @@ class FixDialog(QDialog):
 
             wrap_ex, chk_ex = _center_check(False)
             wrap_ex._chk = chk_ex  # type: ignore[attr-defined]
+            # 勾选「免提醒」时自动联动勾选「记住规则」，避免静默空操作
+            chk_ex.toggled.connect(lambda checked, rchk=chk_rule: rchk.setChecked(True) if checked else None)
             self.table.setCellWidget(i, 7, wrap_ex)
 
         self.lbl.setText(f"{day} 共 {len(self._blocks)} 段；仅改动了「改成」或勾选了「记住规则/免提醒」的段会被保存。")
@@ -270,11 +275,13 @@ class FixDialog(QDialog):
 
             if new_cat == b["category"] and not make_rule and not exempt:
                 continue
+            if exempt and not make_rule:
+                make_rule = True
 
             if make_rule and not kw:
                 proc_item = self.table.item(i, 1)
                 proc_name = proc_item.text().strip() if proc_item else ""
-                if proc_name and rs.is_volatile(proc_name):
+                if proc_name and rs.is_multi_purpose(proc_name):
                     ans = QMessageBox.question(
                         self,
                         "确认整款软件规则",
@@ -304,6 +311,9 @@ class FixDialog(QDialog):
                 QMessageBox.warning(self, "保存失败", str(exc))
                 break
 
+        if changed == 0:
+            QMessageBox.information(self, "纠错与习惯", "没有检测到需要保存的改动。")
+            return
         msg = f"已保存 {changed} 段改动"
         if rules_added:
             msg += f"（其中记住 {rules_added} 条个人规则，后续即刻生效）"
@@ -362,7 +372,9 @@ class FixDialog(QDialog):
 
             btn_del = QPushButton("删除")
             rid = r.get("id") or ""
-            btn_del.clicked.connect(lambda _checked=False, rule_id=rid: self._delete_user_rule(rule_id))
+            btn_del.clicked.connect(
+                lambda _checked=False, rule_id=rid: self._delete_user_rule(rule_id, confirm=True)
+            )
             self.rules_table.setCellWidget(i, 6, btn_del)
 
         self.lbl_rules.setText(
@@ -401,7 +413,35 @@ class FixDialog(QDialog):
         QMessageBox.information(self, "我的习惯规则", f"已更新 {updated} 条个人规则并立即生效。")
         self._load_user_rules()
 
-    def _delete_user_rule(self, rule_id: str) -> None:
+    def _has_unsaved_rule_edits(self) -> bool:
+        for i, r in enumerate(self._rules_rows):
+            w_en = self.rules_table.cellWidget(i, 0)
+            kw_item = self.rules_table.item(i, 2)
+            combo = self.rules_table.cellWidget(i, 3)
+            w_ex = self.rules_table.cellWidget(i, 4)
+            en = bool(w_en and getattr(w_en, "_chk", None) and w_en._chk.isChecked())
+            kw = (kw_item.text() if kw_item else "").strip()
+            cat = combo.currentData() if combo else r.get("category")
+            ex = bool(w_ex and getattr(w_ex, "_chk", None) and w_ex._chk.isChecked())
+            if (
+                en != bool(r.get("enabled", True))
+                or kw != (r.get("keyword") or "")
+                or cat != r.get("category")
+                or ex != bool(r.get("exempt", False))
+            ):
+                return True
+        return False
+
+    def _delete_user_rule(self, rule_id: str, confirm: bool = False) -> None:
         rs = self._ruleset()
+        if confirm:
+            tip = "确定删除这条个人习惯规则吗？"
+            if self._has_unsaved_rule_edits():
+                tip += "\n\n注意：当前列表还有未保存的其他行改动，继续删除会丢弃未保存编辑。"
+            if QMessageBox.question(
+                self, "删除个人规则", tip,
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            ) != QMessageBox.Yes:
+                return
         if rs.delete_user_rule(rule_id):
             self._load_user_rules()

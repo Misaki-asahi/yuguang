@@ -127,18 +127,41 @@ rules:
                 self.assertTrue(srv.start())
                 try:
                     base = f"http://127.0.0.1:{srv.port}"
+                    auth = {"X-FocusPet-Token": srv.token}
+                    auth_json = {"Content-Type": "application/json", "X-FocusPet-Token": srv.token}
 
-                    # GET /api/health
+                    # GET /api/health（本机直连可用；公网 Origin 返回 403 且不含通配 CORS）
                     with urllib.request.urlopen(base + "/api/health", timeout=3) as resp:
                         h = json.loads(resp.read().decode("utf-8"))
                         self.assertTrue(h["ok"])
-                        self.assertEqual(resp.headers.get("Access-Control-Allow-Origin"), "*")
+                        self.assertNotEqual(resp.headers.get("Access-Control-Allow-Origin"), "*")
 
-                    # OPTIONS /api/golden
-                    req_opt = urllib.request.Request(base + "/api/golden", method="OPTIONS")
+                    # P0-1 安全校验：公网恶意 Origin、缺少 Token、非 JSON Content-Type 一律拒绝
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_origin:
+                        urllib.request.urlopen(urllib.request.Request(
+                            base + "/api/health", headers={"Origin": "https://evil.example"}
+                        ), timeout=3)
+                    self.assertEqual(ctx_origin.exception.code, 403)
+
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_tok:
+                        urllib.request.urlopen(base + f"/api/golden?day={day}", timeout=3)
+                    self.assertEqual(ctx_tok.exception.code, 401)
+
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_ct:
+                        urllib.request.urlopen(urllib.request.Request(
+                            base + "/api/golden", data=b"{}", method="POST",
+                            headers={"Content-Type": "text/plain", **auth},
+                        ), timeout=3)
+                    self.assertEqual(ctx_ct.exception.code, 415)
+
+                    # OPTIONS /api/golden 仅对 file:// (Origin: null) 回显 null
+                    req_opt = urllib.request.Request(
+                        base + "/api/golden", method="OPTIONS", headers={"Origin": "null"}
+                    )
                     with urllib.request.urlopen(req_opt, timeout=3) as resp:
                         self.assertEqual(resp.status, 204)
-                        self.assertEqual(resp.headers.get("Access-Control-Allow-Private-Network"), "true")
+                        self.assertEqual(resp.headers.get("Access-Control-Allow-Origin"), "null")
+                        self.assertIsNone(resp.headers.get("Access-Control-Allow-Private-Network"))
 
                     # POST 单条写入
                     body = json.dumps({
@@ -147,8 +170,7 @@ rules:
                         "meta": {"current_category": "unknown", "dominant_proc": "msedge.exe"},
                     }).encode("utf-8")
                     req_post = urllib.request.Request(
-                        base + "/api/golden", data=body, method="POST",
-                        headers={"Content-Type": "application/json"},
+                        base + "/api/golden", data=body, method="POST", headers=auth_json,
                     )
                     with urllib.request.urlopen(req_post, timeout=3) as resp:
                         res = json.loads(resp.read().decode("utf-8"))
@@ -162,21 +184,23 @@ rules:
                         "expected_category": "deep_work", "expected_on_task": True, "note": "写测试",
                     }]}).encode("utf-8")
                     req_batch = urllib.request.Request(
-                        base + "/api/golden", data=batch, method="POST",
-                        headers={"Content-Type": "application/json"},
+                        base + "/api/golden", data=batch, method="POST", headers=auth_json,
                     )
                     with urllib.request.urlopen(req_batch, timeout=3) as resp:
                         bres = json.loads(resp.read().decode("utf-8"))
                         self.assertEqual(bres["saved"], 1)
                         self.assertEqual(bres["labeled_total"], 2)
 
-                    with urllib.request.urlopen(base + f"/api/golden?day={day}", timeout=3) as resp:
+                    with urllib.request.urlopen(
+                        urllib.request.Request(base + f"/api/golden?day={day}", headers=auth), timeout=3
+                    ) as resp:
                         got = json.loads(resp.read().decode("utf-8"))
                         self.assertTrue(got["ok"])
                         self.assertEqual(len(got["labels"]), 2)
                         self.assertEqual(got["labels"][f"{st}-{et}"]["expected_category"], "entertainment")
 
-                    # apply_to_db=False 不改 block；apply_to_db=True 同步修改 block 与 analysis
+                    # apply_to_db=False 不改 block；apply_to_db=True 同步修改 block、on_task 与置信度
+                    store.set_goal("写文档", ts=_ts(10, 50), kind="work")
                     store.replace_blocks(day, [{
                         "start_ts": st, "end_ts": et, "category": "unknown",
                         "activity": "未知", "on_task": None, "confidence": 0.3,
@@ -186,8 +210,7 @@ rules:
                         "expected_category": "learning", "apply_to_db": False,
                     }).encode("utf-8")
                     with urllib.request.urlopen(urllib.request.Request(
-                        base + "/api/golden", data=body_no_db, method="POST",
-                        headers={"Content-Type": "application/json"},
+                        base + "/api/golden", data=body_no_db, method="POST", headers=auth_json,
                     ), timeout=3) as resp:
                         r_no = json.loads(resp.read().decode("utf-8"))
                         self.assertFalse(r_no.get("db_updated", False))
@@ -195,8 +218,9 @@ rules:
 
                     body_db = json.dumps({
                         "date": day, "start_ts": st, "end_ts": et,
-                        "expected_category": "learning", "apply_to_db": True,
+                        "expected_category": "deep_work", "apply_to_db": True,
                         "remember_rule": True, "rule_exempt": True,
+                        "rule_keyword": "系统课程",
                         "meta": {"dominant_proc": "LearnBrowser.exe", "dominant_title": "系统课程 - 第1课"},
                     }).encode("utf-8")
                     srv_rs = RuleSet(t / "rules.yaml", user_path=t / "srv_user_rules.yaml")
@@ -204,15 +228,18 @@ rules:
                     srv = LabelServer(store, srv_rs, port=0, golden_path=gpath)
                     self.assertTrue(srv.start())
                     base = f"http://127.0.0.1:{srv.port}"
+                    auth_json = {"Content-Type": "application/json", "X-FocusPet-Token": srv.token}
                     with urllib.request.urlopen(urllib.request.Request(
-                        base + "/api/golden", data=body_db, method="POST",
-                        headers={"Content-Type": "application/json"},
+                        base + "/api/golden", data=body_db, method="POST", headers=auth_json,
                     ), timeout=3) as resp:
                         r_yes = json.loads(resp.read().decode("utf-8"))
                         self.assertTrue(r_yes.get("db_updated"))
                         self.assertTrue(r_yes.get("rule_saved"))
-                    self.assertEqual(store.blocks(day)[0]["category"], "learning")
-                    self.assertEqual(srv_rs.classify("LearnBrowser.exe", "系统课程 - 第2课").category, "learning")
+                    blk_after = store.blocks(day)[0]
+                    self.assertEqual(blk_after["category"], "deep_work")
+                    self.assertEqual(blk_after["on_task"], 1)
+                    self.assertEqual(blk_after["confidence"], 1.0)
+                    self.assertEqual(srv_rs.classify("LearnBrowser.exe", "系统课程 - 第2课").category, "deep_work")
                     self.assertTrue(srv_rs.classify("LearnBrowser.exe", "系统课程 - 第2课").exempt)
                 finally:
                     srv.stop()
@@ -246,7 +273,7 @@ rules:
                     golden.upsert_label(store, rs, day, st, et, "deep_work", True, "", golden_path=gpath)
 
                     # 正常日报：含标注面板、已标徽章、同时修正开关，且缺失截图不产生裂图
-                    p_day = render.render_day(cfg, store, day, open_browser=False)
+                    p_day = render.render_day(cfg, store, day, open_browser=False, ruleset=rs)
                     html_day = p_day.read_text(encoding="utf-8")
                     self.assertIn('<div class="lbl-box">', html_day)
                     self.assertIn("lblFixDb", html_day)
@@ -276,7 +303,7 @@ rules:
                         "shot_ref": "shots/2026-11-20/wx.jpg",
                         "shot_ts": st + 30, "shot_proc": "Weixin.exe",
                     }])
-                    p_mis = render.render_day(cfg, store, day, open_browser=False)
+                    p_mis = render.render_day(cfg, store, day, open_browser=False, ruleset=rs)
                     self.assertIn("非本窗口截图，校准请以左侧文字为准", p_mis.read_text(encoding="utf-8"))
                 finally:
                     store.close()
@@ -389,7 +416,7 @@ rules:
                         "activity": "看视频", "on_task": 0, "confidence": 0.9,
                         "shot_ref": f"shots/{day}/s1.jpg", "shot_ts": st + 60, "shot_proc": "msedge.exe",
                     }])
-                    p0 = render.render_day(cfg, store, day, open_browser=False)
+                    p0 = render.render_day(cfg, store, day, open_browser=False, ruleset=rs)
                     h0 = p0.read_text(encoding="utf-8")
                     self.assertIn("filterBar", h0)
                     self.assertIn('id="lblFixDb" checked', h0)
@@ -406,18 +433,42 @@ rules:
                     self.assertNotIn("<img src=", h_det)
                     self.assertNotIn('class="shot-cap"', h_det)
 
-                    # 改完分类后调用 POST /api/rerender 重渲染汇总
+                    # 改完分类后调用 POST /api/rerender 重渲染汇总（须带 Token，并拒绝非法日期 2026-99-99）
                     store.set_block_category(int(store.blocks(day)[0]["id"]), "deep_work")
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_bad_day:
+                        urllib.request.urlopen(urllib.request.Request(
+                            f"http://127.0.0.1:{srv.port}/api/rerender",
+                            data=json.dumps({"day": "2026-99-99"}).encode("utf-8"),
+                            method="POST",
+                            headers={"Content-Type": "application/json", "X-FocusPet-Token": srv.token},
+                        ), timeout=3)
+                    self.assertEqual(ctx_bad_day.exception.code, 400)
+
                     req = urllib.request.Request(
                         f"http://127.0.0.1:{srv.port}/api/rerender",
                         data=json.dumps({"day": day}).encode("utf-8"),
                         method="POST",
-                        headers={"Content-Type": "application/json"},
+                        headers={"Content-Type": "application/json", "X-FocusPet-Token": srv.token},
                     )
                     with urllib.request.urlopen(req, timeout=3) as resp:
                         res = json.loads(resp.read().decode("utf-8"))
                         self.assertTrue(res["ok"])
-                    self.assertIn("深度工作", p0.read_text(encoding="utf-8"))
+                    rerendered = p0.read_text(encoding="utf-8")
+                    self.assertIn("深度工作", rerendered)
+                    self.assertIn("40 分钟", rerendered)
+
+                    # 周/月报支持 as_of 与未声明目标口径（不把未统计当 0 分钟）
+                    from datetime import date as _date
+                    from focuspet.report import summary
+                    store.replace_blocks("2026-10-15", [{
+                        "start_ts": int(datetime(2026, 10, 15, 9, 0).timestamp()),
+                        "end_ts": int(datetime(2026, 10, 15, 10, 0).timestamp()),
+                        "category": "deep_work", "activity": "写代码", "on_task": None, "confidence": 0.9,
+                    }])
+                    mp = summary.render_period(cfg, store, "monthly", today=_date(2026, 10, 20), open_browser=False)
+                    mh = mp.read_text(encoding="utf-8")
+                    self.assertIn("未统计", mh)
+                    self.assertIn("10-15", mh)
                 finally:
                     srv.stop()
                     store.close()

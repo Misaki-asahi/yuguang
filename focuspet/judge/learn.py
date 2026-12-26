@@ -13,25 +13,15 @@ import time
 from pathlib import Path
 
 from ..analyze import golden
-from ..analyze.rules import RuleSet
+from ..analyze.rules import RuleSet, extract_keyword
 from ..log import get
 
 log = get("learn")
 
 
 def _rule_keyword(title: str) -> str:
-    """从窗口标题里取一个能当 title_contains 的片段。
-
-    浏览器标题里的「和另外 N 个页面」「- 个人 - Microsoft Edge」都是会变的，
-    带上就会永远匹配不上，所以先剥掉再取站点/文档名。
-    """
-    t = (title or "").strip()
-    t = re.sub(r"\s*和另外\s*\d+\s*个页面", "", t)
-    for sep in (" - ", " · ", " — ", " | "):
-        if sep in t:
-            t = t.split(sep)[0].strip()
-            break
-    return t.strip()[:16]
+    """复用到 rules.extract_keyword，保持唯一实现与旧引用兼容。"""
+    return extract_keyword(title)
 
 
 class Corrections:
@@ -81,6 +71,11 @@ class Corrections:
         golden_id = ""
         if save_golden and new_cat in golden.VALID_CATEGORIES:
             try:
+                existing = golden.day_labels(block_day, golden_path=golden_path).get(
+                    f"{int(block['start_ts'])}-{int(block['end_ts'])}"
+                ) or {}
+                keep_ot = existing.get("expected_on_task")
+                keep_note = str(existing.get("note") or "").strip() or "面板纠错"
                 res = golden.upsert_label(
                     self.store,
                     ruleset or RuleSet(),
@@ -88,8 +83,8 @@ class Corrections:
                     start_ts=int(block["start_ts"]),
                     end_ts=int(block["end_ts"]),
                     expected_category=new_cat,
-                    expected_on_task=None,
-                    note="面板纠错",
+                    expected_on_task=keep_ot,
+                    note=keep_note,
                     golden_path=golden_path,
                     meta={
                         "current_category": old,
@@ -129,8 +124,11 @@ class Corrections:
         proc, title, _ = self.store.dominant_window(block["start_ts"], block["end_ts"])
         if not proc:
             return None
-        kw = _rule_keyword(title) if keyword is None else str(keyword).strip()
         rs = ruleset if ruleset is not None else RuleSet()
+        if keyword is None:
+            kw = _rule_keyword(title) if rs.is_multi_purpose(proc) else ""
+        else:
+            kw = str(keyword).strip()
         saved = rs.upsert_user_rule(proc, cat, keyword=kw, exempt=bool(exempt))
         if saved is None:
             return None

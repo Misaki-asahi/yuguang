@@ -89,8 +89,8 @@ class Judge:
         idle_gap = now - int(state.get("last", 0))
         cap_l3 = int(self.j.get("l3_daily_cap", 5))
         cap_l2 = int(self.j.get("l2_daily_cap", 12))
-        if idle_gap >= cooldown or idle_gap > 300:
-            # 新的一段离题（冷却已过，或中间断过 5 分钟以上——别让重启继承上一次的怒气）
+        if idle_gap >= cooldown:
+            # 冷却期已过，作为新的一段离题重新从 L1 起算
             level = 1
         else:
             level = self._level(block, now, state)       # 同一段，最多升一级
@@ -173,22 +173,19 @@ class Judge:
             return True
         # 临时豁免：今天这个应用（或浏览器特定标题）已被用户点过「我在做正事」
         exempt = self.exempt_today_entries(now)
-        proc = (block.get("proc") or "").lower()
+        proc = (block.get("proc") or "").strip().lower()
         title = (block.get("title") or "").lower()
-        words = (block.get("activity") or "").lower()
-        hay = f"{proc} {title} {words}"
         for e in exempt:
             if isinstance(e, dict):
                 ep = (e.get("proc") or "").strip().lower()
                 ek = (e.get("keyword") or "").strip().lower()
-                if not ep:
+                if not ep or ep != proc:
                     continue
-                if ep != proc and ep not in proc:
-                    continue
-                if not ek or ek in title or ek in words:
+                if not ek or ek in title:
                     return True
             elif isinstance(e, str) and e.strip():
-                if e.strip().lower() in hay:
+                es = e.strip().lower()
+                if es == proc or (title and es in title):
                     return True
         return False
 

@@ -188,23 +188,39 @@ class Tray(QSystemTrayIcon):
 
     def _open_report(self):
         from ..report.render import render_day
-        path = render_day(self.app.cfg, self.app.store, day_of(time.time()))
-        self.message("余光", f"日报已生成：{path.name}")
+        try:
+            path = render_day(self.app.cfg, self.app.store, day_of(time.time()),
+                              ruleset=getattr(self.app, "rules", None))
+            self.message("余光", f"日报已生成：{path.name}")
+        except Exception as exc:
+            log.warning("托盘生成日报失败：%s", exc)
+            self.message("余光", f"日报生成失败：{exc}")
 
     def _open_period(self, kind: str):
         from ..report.summary import render_period
-        path = render_period(self.app.cfg, self.app.store, kind)
         what = "周报" if kind == "weekly" else "月报"
-        self.message("余光", f"{what}已生成：{path.name}")
+        try:
+            path = render_period(self.app.cfg, self.app.store, kind)
+            self.message("余光", f"{what}已生成：{path.name}")
+        except Exception as exc:
+            log.warning("托盘生成%s失败：%s", what, exc)
+            self.message("余光", f"{what}生成失败：{exc}")
+
+    def _dialog_parent(self):
+        return self.panel if (self.panel is not None and self.panel.isVisible()) else None
 
     def _open_fix(self):
-        dlg = FixDialog(self.app)
+        dlg = FixDialog(self.app, self._dialog_parent())
+        dlg.raise_()
+        dlg.activateWindow()
         dlg.exec()
         if self.panel is not None:
             self.panel.refresh()
 
     def _open_settings(self):
-        dlg = SettingsDialog(self.app.cfg, app=self.app)
+        dlg = SettingsDialog(self.app.cfg, self._dialog_parent(), app=self.app)
+        dlg.raise_()
+        dlg.activateWindow()
         if dlg.exec():
             dlg.apply()
             if self.panel is not None:

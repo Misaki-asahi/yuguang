@@ -54,7 +54,8 @@ class App:
         # 把「10 分钟一张」变成「每次重启一张」。
         self._last_shot = float(self.store.last_shot_ts())
         self._shot_win = None          # 上一张截图拍的是哪个窗口
-        self._last_report_day = ""
+        self._last_report_day = str(self.store.kv_get("last_report_day", "") or "")
+        self._stopped = False
         self.label_server = None
 
     # ---------------------------------------------------------------- 通知
@@ -196,18 +197,28 @@ class App:
                 log.debug("正向反馈失败，忽略")
 
     # ---------------------------------------------------------------- 日报
+    def _report_hm(self) -> tuple[int, int]:
+        try:
+            hh, mm = (int(x) for x in str(self.cfg["report"].get("time", "22:00")).split(":")[:2])
+            if 0 <= hh <= 23 and 0 <= mm <= 59:
+                return hh, mm
+        except Exception:
+            pass
+        return 22, 0
+
     def report_loop(self) -> None:
         while not self._stop:
             try:
                 day = day_of(time.time())
-                hh, mm = (int(x) for x in str(self.cfg["report"].get("time", "22:00")).split(":"))
+                hh, mm = self._report_hm()
                 now = time.localtime()
                 if (now.tm_hour, now.tm_min) >= (hh, mm) and self._last_report_day != day:
                     from .report.render import render_day
                     # 出日报前先让模型复核一遍：低置信度重判 + 规则巡检 + 目标匹配
                     self._auto_review(day)
-                    path = render_day(self.cfg, self.store, day)
+                    path = render_day(self.cfg, self.store, day, ruleset=self.rules)
                     self._last_report_day = day
+                    self.store.kv_set("last_report_day", day)
                     log.info("日报完成：%s", path)
                     self.notify("今日日报", self._digest(day))
                     self.maintenance()
@@ -313,13 +324,12 @@ class App:
         """解析「我在做正事（今日免打扰）」的目标 (proc, keyword, label)。
 
         优先锁定最近 10 分钟内触发提醒的窗口，避免右键点桌宠时抓到桌宠自身；
-        独立软件按整进程豁免，浏览器 / volatile 进程按「进程 + 标题关键词」豁免。
+        独立软件按整进程豁免，浏览器 / volatile 多用途进程按「进程 + 标题关键词」豁免。
         """
-        from .judge.learn import _rule_keyword
+        from .analyze.rules import extract_keyword
 
         now_ts = int(now or time.time())
-        browsers = {"chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "arc.exe"}
-        self_procs = {"python.exe", "pythonw.exe"}
+        self_procs = ("python.exe", "pythonw.exe")
 
         proc, title = "", ""
         last_alert = getattr(self.intervener, "last_alert_target", None)
@@ -329,18 +339,16 @@ class App:
             title = str(last_alert.get("title") or "").strip()
 
         if not proc:
-            row = self.store.latest_sample(max_age_sec=600)
-            if row is not None and not row["idle"] and not row["sensitive"]:
-                cand = (row["proc"] or "").strip()
-                if cand and cand.lower() not in self_procs:
-                    proc = cand
-                    title = (row["title"] or "").strip()
+            row = self.store.latest_sample(max_age_sec=600, exclude_procs=self_procs)
+            if row is not None:
+                proc = (row["proc"] or "").strip()
+                title = (row["title"] or "").strip()
 
         if not proc:
             return None
 
-        need_kw = self.rules.is_volatile(proc) or proc.lower() in browsers
-        kw = _rule_keyword(title) if (need_kw and title) else ""
+        need_kw = self.rules.is_multi_purpose(proc)
+        kw = extract_keyword(title) if (need_kw and title) else ""
         label_txt = f"{proc} · {kw}" if kw else proc
         return proc, kw, label_txt
 
@@ -395,6 +403,9 @@ class App:
                  self.cfg["capture"]["window_poll_sec"])
 
     def stop(self) -> None:
+        if self._stopped:
+            return
+        self._stopped = True
         self._stop = True
         if self.label_server is not None:
             self.label_server.stop()
@@ -436,7 +447,7 @@ def _cmd_unknown(store, days: int = 2) -> None:
     print(f"{'条数':>5} {'约分钟':>7}  进程 / 标题")
     for (proc, title), n in counter.most_common(20):
         print(f"{n:>5} {n * poll / 60:>7.0f}  {proc} | {title}")
-    print("\n可追加进本地个人规则 focuspet/data/user_rules.yaml（或共用 rules.yaml），然后：")
+    print("\n可追加进本机个人规则 focuspet/data/user_rules.yaml（或在桌面「纠错与习惯」里添加），然后：")
     print("  python -m focuspet --reclassify <日期>   # 让历史数据也用上新规则")
 
 
@@ -487,7 +498,7 @@ def _cmd_suggest_rules(store, days: int = 7) -> None:
         print(f"{g['n']:>4} {g['conf'] / g['n']:>6.2f}  "
               f"{g['proc']:<24} {g['category']}{head}")
 
-    print("\n确认无误的话，可放进本地个人规则 focuspet/data/user_rules.yaml（或共用 rules.yaml）：\n")
+    print("\n确认无误的话，可放进本机个人规则 focuspet/data/user_rules.yaml：\n")
     stamp = time.strftime("%Y%m%d")
     for i, g in enumerate(cands, 1):
         act = g["act"].most_common(1)[0][0] if g["act"] else "未识别"
@@ -600,9 +611,15 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.report:
+        from datetime import datetime as _dt
         from .report.render import render_day
-        store = Store()
         day = day_of(time.time()) if args.report == "today" else args.report
+        try:
+            _dt.strptime(day, "%Y-%m-%d")
+        except ValueError:
+            print(f"日期格式错误（需要 YYYY-MM-DD）：{day}")
+            return 1
+        store = Store()
         path = render_day(cfg, store, day, open_browser=not args.no_open)
         print(_summary(cfg, store, day))
         print(f"日报：{path}")

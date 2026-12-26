@@ -77,14 +77,45 @@ USER_TEMPLATE = """【用户今日目标】
 请分析以上内容，输出 JSON。"""
 
 
+def is_local_endpoint(url: str) -> bool:
+    """判断模型接口地址是否指向本机回环地址（用于全本地隐私档硬校验）。"""
+    from urllib.parse import urlparse
+    try:
+        host = (urlparse(str(url or "").strip()).hostname or "").strip().lower()
+    except Exception:
+        return False
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
+def _parse_bool(val) -> bool | None:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)) and val in (0, 1):
+        return bool(val)
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if s == "true":
+            return True
+        if s == "false":
+            return False
+    return None
+
+
 def enabled(cfg: dict) -> bool:
+    priv = str(cfg.get("privacy", {}).get("mode", "masked") or "masked").strip()
+    if priv == "meta_only":
+        return False
     a = cfg["analyze"]
     if a.get("mode") == "rules_only":
         return False
-    if not (a.get("endpoint") and a.get("model")):
+    endpoint = str(a.get("endpoint") or "").strip()
+    if not (endpoint and a.get("model")):
+        return False
+    # 全本地隐私档硬约束：非回环地址一律视为未启用，绝不外发云端
+    if priv == "local" and not is_local_endpoint(endpoint):
         return False
     # 云端模式下没有 key 就等于没配：否则批次会白切到 15 分钟，每批再报一次「未设置 Key」
-    if a.get("mode") == "cloud" and not config.env_key(cfg):
+    if a.get("mode") == "cloud" and priv != "local" and not config.env_key(cfg):
         return False
     return True
 
@@ -166,12 +197,21 @@ def build_messages(cfg: dict, batch: dict) -> dict:
 
 
 def _post(cfg: dict, payload: dict) -> tuple[str | None, str | None]:
+    priv = str(cfg.get("privacy", {}).get("mode", "masked") or "masked").strip()
+    if priv == "meta_only":
+        return None, "当前为只记元数据隐私档，已禁止调用外部模型"
+
     a = cfg["analyze"]
+    url = str(a.get("endpoint") or "").strip().rstrip("/")
+    if not url:
+        return None, "未配置模型接口地址"
+    if priv == "local" and not is_local_endpoint(url):
+        return None, f"当前为全本地隐私档，已拦截非本机接口地址：{url}"
+
     key = config.env_key(cfg)
-    if not key and a.get("mode") == "cloud":
+    if not key and a.get("mode") == "cloud" and priv != "local":
         return None, "未设置 API Key（环境变量 %s）" % a.get("api_key_env")
 
-    url = a["endpoint"].rstrip("/")
     if not url.endswith("/chat/completions"):
         url = url + "/chat/completions"
     body = json.dumps(payload).encode("utf-8")
@@ -243,13 +283,13 @@ def validate(data: dict | None, win_start: int, win_end: int,
             continue
         conf = float(s.get("confidence") or 0)
         conf = max(0.0, min(1.0, conf))
-        if conf < 0.6:
+        if conf < float(min_conf):
             cat = "unknown"             # 低置信度归入 unknown，不参与统计
         out.append({
             "start_ts": st, "end_ts": et,
             "activity": str(s.get("activity", ""))[:40],
             "category": cat,
-            "on_task": s.get("on_task"),
+            "on_task": _parse_bool(s.get("on_task")),
             "confidence": conf,
             "evidence": str(s.get("evidence", ""))[:200],
             "source": "vlm",
@@ -345,7 +385,8 @@ def match_goal(cfg: dict, day: str, goal_text: str,
             et = int(base.replace(hour=h2, minute=m2).timestamp())
         except Exception:
             continue
-        if st >= et or "on_task" not in s:
+        ot = _parse_bool(s.get("on_task"))
+        if st >= et or ot is None:
             continue
-        out.append({"start_ts": st, "end_ts": et, "on_task": bool(s["on_task"])})
+        out.append({"start_ts": st, "end_ts": et, "on_task": ot})
     return out or None, None

@@ -118,11 +118,23 @@ class TestUISmoke(unittest.TestCase):
                     self.assertEqual(dlg.rules_table.rowCount(), 0)
                     dlg.close()
 
-                    # SettingsDialog 构造、新选项保存与热更新回调
+                    # SettingsDialog：立即清理不提前污染内存 cfg，点击保存后才写入并触发热更新
                     reloaded = []
                     fake_app.apply_runtime_settings = lambda: reloaded.append(True)
                     sdlg = SettingsDialog(cfg, app=fake_app)
                     self.assertGreaterEqual(sdlg.privacy.count(), 3)
+                    sdlg.shot_days.setValue(3)
+                    with (
+                        patch("PySide6.QtWidgets.QMessageBox.question", return_value=0x00004000),  # QMessageBox.Yes
+                        patch("PySide6.QtWidgets.QMessageBox.information"),
+                        patch("focuspet.maintenance.clean_all", return_value={
+                            "shot_days_removed": 0, "log_files_removed": 0,
+                            "samples_removed": 0, "freed_bytes": 0, "kept_days": 3,
+                        }),
+                    ):
+                        sdlg._cleanup_now()
+                    self.assertEqual(cfg["retention"]["shots_days"], 7)  # 尚未点保存，内存 cfg 保持原值
+
                     sdlg.shot_fullscreen.setChecked(True)
                     sdlg.rest_minutes.setValue(15)
                     sdlg.pet_wander.setChecked(True)
@@ -132,6 +144,15 @@ class TestUISmoke(unittest.TestCase):
                     self.assertTrue(cfg["ui"]["pet_wander"])
                     self.assertEqual(reloaded, [True])
                     sdlg.close()
+
+                    # FixDialog 单独勾选「免提醒」会自动联动勾选「记住规则」
+                    dlg_ex = FixDialog(fake_app)
+                    dlg_ex.chk_show_all.setChecked(True)
+                    qt_app.processEvents()
+                    dlg_ex.table.cellWidget(0, 7)._chk.setChecked(True)
+                    qt_app.processEvents()
+                    self.assertTrue(dlg_ex.table.cellWidget(0, 6)._chk.isChecked())
+                    dlg_ex.close()
 
                     # ControlPanel 直接改目标类型即时落库 + 实时状态行
                     idx_study = panel.goal_kind.findData("study")

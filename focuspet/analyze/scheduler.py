@@ -69,6 +69,24 @@ class Scheduler:
         now = int(now or time.time())
         day = day_of(now)
         day_start, _ = self._bounds(day)
+
+        # 跨零点尾部补批：先收尾前一天最后未跑完的窗口，避免每天末尾丢 1~15 分钟
+        last_end = self.store.last_batch_end()
+        if 0 < last_end < day_start and (day_start - last_end) <= 86400:
+            prev_day = day_of(last_end)
+            prev_done = 0
+            pws = last_end
+            while pws < day_start:
+                pwe = min(day_start, pws + self.batch_sec)
+                try:
+                    if self.process_window(pws, pwe):
+                        prev_done += 1
+                except Exception as exc:
+                    log.exception("跨日补批 %s-%s 失败：%s", pws, pwe, exc)
+                pws = pwe
+            if prev_done:
+                self.rebuild(prev_day)
+
         anchor = self._anchor(day_start, now)
 
         done = 0
@@ -106,6 +124,20 @@ class Scheduler:
         start = int(_t.mktime((t.tm_year, t.tm_mon, t.tm_mday, 0, 0, 0, 0, 0, -1)))
         return start, start + 86400
 
+    # ---------------------------------------------------------------- 预算工具
+    def _budget_ok(self, day: str, est: float) -> bool:
+        budget = float(self.cfg["analyze"].get("daily_budget_cny", 2.0))
+        if budget <= 0:
+            return False
+        spend = float(self.store.kv_get(f"spend:{day}", 0) or 0)
+        return spend + est <= budget
+
+    def _note_spend(self, day: str, est: float) -> None:
+        if est <= 0:
+            return
+        spend = float(self.store.kv_get(f"spend:{day}", 0) or 0)
+        self.store.kv_set(f"spend:{day}", round(spend + est, 4))
+
     # ---------------------------------------------------------------- 单批
     def process_window(self, ws: int, we: int) -> bool:
         samples = self.store.samples(ws, we)
@@ -114,47 +146,55 @@ class Scheduler:
 
         segs = self._rules_segments(samples)
         for s in segs:
-            s["source"] = "user_rules" if s.get("user_locked") else "rules"
+            if s.get("sensitive"):
+                s["source"] = "sensitive"
+            elif s.get("user_locked"):
+                s["source"] = "user_rules"
+            else:
+                s["source"] = "rules"
 
-        # 只把「规则认不出来」或「内容本来就不固定」且未被个人规则锁定的段交给模型：
-        # 同一个 agent/IDE 窗口里可能写代码、查资料、闲聊，但用户自定的个人习惯永远以本地优先。
+        # 只把「规则认不出来」或「内容本来就不固定」且未被个人规则锁定、非敏感窗口的段交给模型
         if self._vlm_allowed():
             targets = []
             for s in segs:
-                if s.get("user_locked"):
+                if s.get("user_locked") or s.get("sensitive"):
                     continue
                 if s["category"] == "unknown":
                     targets.append(s)
                     continue
                 procs = [r["proc"] for r in samples
-                         if s["start_ts"] <= int(r["ts"]) < s["end_ts"] and r["proc"]]
+                         if s["start_ts"] <= int(r["ts"]) < s["end_ts"]
+                         and r["proc"] and not r["sensitive"]]
                 if procs and self.rules.is_volatile(max(set(procs), key=procs.count)):
                     s["_volatile"] = True
                     targets.append(s)
             if targets:
                 for t in targets:
                     t["_target"] = True
-                sub = [r for r in samples if _in_ranges(int(r["ts"]), targets)]
+                sub = [
+                    r for r in samples
+                    if _in_ranges(int(r["ts"]), targets)
+                    and not r["sensitive"]
+                    and (r["title"] or "") != "<sensitive>"
+                ]
                 batch = self._build_batch(ws, we, sub, focus=targets)
                 if batch and batch["frames"]:
-                    spend = float(self.store.kv_get(f"spend:{day_of(ws)}", 0) or 0)
+                    wday = day_of(ws)
                     est = vlm.estimate_cost(self.cfg, len(batch["frames"]))
-                    budget = float(self.cfg["analyze"].get("daily_budget_cny", 2.0))
-                    if spend + est <= budget:
+                    if self._budget_ok(wday, est):
                         out, err = vlm.analyze(self.cfg, batch)
                         if out:
                             trust_vol = bool(self.cfg["analyze"].get("trust_vlm_volatile", False))
                             segs = self._fill_holes(segs, out, trust_vlm_volatile=trust_vol)
                             try:
-                                self._record_unknowns(out, samples)
+                                self._record_unknowns(out, sub)
                             except Exception:
                                 log.debug("记录未知段失败", exc_info=True)
-                            self.store.kv_set(f"spend:{day_of(ws)}",
-                                              round(spend + est, 4))
+                            self._note_spend(wday, est)
                         else:
                             log.warning("补未知段失败，本批保留规则结果：%s", err)
                     else:
-                        log.warning("今日预算已用完（%.2f/%.2f），本批只用规则", spend, budget)
+                        log.warning("今日预算已用完，本批只用规则")
 
         self.store.insert_analysis(f"{ws}-{we}", segs)
         return True
@@ -230,23 +270,34 @@ class Scheduler:
                 and float(b["confidence"] or 0) < 0.6]
         changed = 0
         for b in rows[:max(1, int(limit))]:
-            samples = self.store.samples(b["start_ts"], b["end_ts"])
+            # 先拦截个人规则/人工纠错/敏感段，绝不在检查前发给云端模型
+            if self.store.is_protected_range(day, b["start_ts"], b["end_ts"]):
+                continue
+            proc, title, _ = self.store.dominant_window(b["start_ts"], b["end_ts"])
+            if proc and self.rules.classify(proc, title).source == "user":
+                continue
+            samples = [
+                r for r in self.store.samples(b["start_ts"], b["end_ts"])
+                if not r["sensitive"] and (r["title"] or "") != "<sensitive>"
+            ]
             if not samples:
                 continue
             batch = self._build_batch(b["start_ts"], b["end_ts"], samples)
             if not batch or not batch["frames"]:
                 continue
+            est = vlm.estimate_cost(self.cfg, len(batch["frames"]))
+            if not self._budget_ok(day, est):
+                log.info("低置信度复核因预算上限停止")
+                break
             out, err = vlm.analyze(self.cfg, batch)
             if not out:
                 log.debug("复核失败（%s），跳过", err)
                 continue
+            self._note_spend(day, est)
             best = max(out, key=lambda s: _overlap(s, b))
             if _overlap_ratio(best, b) < 0.5 or float(best["confidence"]) < 0.7:
                 continue
             if best["category"] == b["category"]:
-                continue
-            proc, title, _ = self.store.dominant_window(b["start_ts"], b["end_ts"])
-            if proc and self.rules.classify(proc, title).source == "user":
                 continue
             # 不让模型把「工作/学习」降级成「生活/系统」：那两个类别信息量最低，
             # 模型看不清截图时就爱填它们，会把好好的工作段吃掉（实测踩过）
@@ -279,22 +330,31 @@ class Scheduler:
         picked = rows[::step][:max(1, int(samples))]
         found = 0
         for b in picked:
-            segs = self.store.samples(b["start_ts"], b["end_ts"])
+            if self.store.is_protected_range(day, b["start_ts"], b["end_ts"]):
+                continue
+            proc, title, _ = self.store.dominant_window(b["start_ts"], b["end_ts"])
+            if proc and self.rules.classify(proc, title).source == "user":
+                continue
+            segs = [
+                r for r in self.store.samples(b["start_ts"], b["end_ts"])
+                if not r["sensitive"] and (r["title"] or "") != "<sensitive>"
+            ]
             if not segs:
                 continue
             batch = self._build_batch(b["start_ts"], b["end_ts"], segs)
             if not batch or not batch["frames"]:
                 continue
+            est = vlm.estimate_cost(self.cfg, len(batch["frames"]))
+            if not self._budget_ok(day, est):
+                break
             out, err = vlm.analyze(self.cfg, batch)
             if not out:
                 continue
+            self._note_spend(day, est)
             best = max(out, key=lambda s: _overlap(s, b))
             if _overlap_ratio(best, b) < 0.5 or float(best["confidence"]) < 0.8:
                 continue
             if best["category"] == b["category"]:
-                continue
-            proc, title, _ = self.store.dominant_window(b["start_ts"], b["end_ts"])
-            if proc and self.rules.classify(proc, title).source == "user":
                 continue
             self.store._exec(
                 "INSERT INTO rule_conflict(day, block_id, rule_cat, model_cat, proc, title,"
@@ -312,7 +372,7 @@ class Scheduler:
         """让模型按「今天的目标」重新判断各时间块的 on_task。
 
         规则模式的 on_task 是按类别推断的，读不懂语义；这一步用纯文本补上。
-        只改统计口径，不影响已经发生的提醒。
+        个人规则、手工纠错与敏感窗口严禁发送给外部模型。
         """
         if not self._vlm_allowed():
             return 0
@@ -320,19 +380,33 @@ class Scheduler:
         if not goal:
             log.info("目标匹配跳过：当天没有声明目标")
             return 0
-        blocks = [dict(b) for b in self.store.blocks(day) if b["category"] != "gap"]
+        raw_blocks = [dict(b) for b in self.store.blocks(day) if b["category"] != "gap"]
+        blocks = []
+        for b in raw_blocks:
+            act = str(b.get("activity") or "")
+            if "敏感窗口" in act or act == "（个人习惯）":
+                continue
+            if self.store.is_protected_range(day, b["start_ts"], b["end_ts"]):
+                continue
+            proc, title, _ = self.store.dominant_window(b["start_ts"], b["end_ts"])
+            if proc and self.rules.classify(proc, title).source == "user":
+                continue
+            b["win_hint"] = self._win_hint(int(b["start_ts"]), int(b["end_ts"]))
+            blocks.append(b)
         if not blocks:
             return 0
-        # 一次只发十几块：免费模型的 max_tokens=1024，块多了 JSON 会被截断
-        for b in blocks:
-            b["win_hint"] = self._win_hint(int(b["start_ts"]), int(b["end_ts"]))
         chunk = max(4, int(self.cfg["analyze"].get("goal_chunk", 12)))
+        est_text = float(self.cfg["analyze"].get("cost_per_text_cny", 0.002))
         n = 0
         for i in range(0, len(blocks), chunk):
+            if not self._budget_ok(day, est_text):
+                log.info("目标匹配因预算上限停止")
+                break
             part = blocks[i:i + chunk]
             out, err = vlm.match_goal(self.cfg, day, goal["text"], part)
             if not out:
                 continue
+            self._note_spend(day, est_text)
             for s in out:
                 n += self.store.set_block_on_task(s["start_ts"], s["end_ts"], s["on_task"])
             time.sleep(1.0)
@@ -391,6 +465,8 @@ class Scheduler:
                         and m["category"] in ("life", "system"):
                     act = (m.get("activity") or "").strip()
                     if act and act not in ("无操作", "无可见活动"):
+                        if ms > cursor:
+                            filled.append({**s, "start_ts": cursor, "end_ts": ms})
                         filled.append({**s, "start_ts": ms, "end_ts": me, "activity": act})
                         cursor = max(cursor, me)
                     continue
@@ -456,13 +532,14 @@ class Scheduler:
                 continue
             if r["sensitive"] or (r["title"] or "") == "<sensitive>":
                 cat, act, conf = "unknown", "敏感窗口（不记录细节）", 1.0
-                is_exempt, is_user = False, False
+                is_exempt, is_user, is_sens = False, False, True
                 evidence = "敏感窗口，只记录时间，不记录内容。"
             else:
                 hit = self.rules.classify(r["proc"], r["title"], _parent_of(r))
                 cat, act, conf = hit.category, describe(hit, r["proc"]), hit.weight
                 is_exempt = bool(hit.exempt)
                 is_user = (hit.source == "user")
+                is_sens = False
                 src_txt = "个人规则" if is_user else f"规则 {hit.rule_id}"
                 evidence = (f"进程 {r['proc']}，窗口「{(r['title'] or '')[:40]}」，"
                             f"命中{src_txt}（权重 {hit.weight:.2f}）")
@@ -472,6 +549,7 @@ class Scheduler:
                 and cur["category"] == cat
                 and bool(cur.get("exempt")) == is_exempt
                 and bool(cur.get("user_locked")) == is_user
+                and bool(cur.get("sensitive")) == is_sens
             ):
                 cur["end_ts"] = ts
                 cur["_conf_sum"] += conf
@@ -481,7 +559,7 @@ class Scheduler:
             cur = {"start_ts": ts, "end_ts": ts, "category": cat,
                    "activity": act, "on_task": self._on_task(cat, ts),
                    "confidence": conf, "_conf_sum": conf, "_conf_n": 1,
-                   "exempt": is_exempt, "user_locked": is_user,
+                   "exempt": is_exempt, "user_locked": is_user, "sensitive": is_sens,
                    "shot_ref": r["shot"], "evidence": evidence}
             if r["shot"]:
                 cur["shot_ref"] = r["shot"]
@@ -536,19 +614,25 @@ class Scheduler:
         }
 
     def _candidates(self, samples: list) -> list[str]:
-        """规则对这批采样的初判（前两类），给模型当参考，不强制。"""
+        """仅使用仓库默认规则对这批采样做初判（严禁读取个人习惯规则或敏感样本）。"""
         counter: dict[str, int] = {}
         for r in samples:
-            if r["idle"]:
+            if r["idle"] or r["sensitive"] or (r["title"] or "") == "<sensitive>":
                 continue
-            hit = self.rules.classify(r["proc"], r["title"], _parent_of(r))
+            hit = self.rules.classify_default_only(r["proc"], r["title"], _parent_of(r))
             if hit.category != "unknown":
                 counter[hit.category] = counter.get(hit.category, 0) + 1
         return [c for c, _ in sorted(counter.items(), key=lambda kv: -kv[1])[:2]]
 
     def _prev_summary(self, ws: int) -> str:
         rows = self.store.analyses(day_of(ws - 1))
-        rows = [r for r in rows if int(r["end_ts"]) <= ws]
+        rows = [
+            r for r in rows
+            if int(r["end_ts"]) <= ws
+            and (r["source"] or "") not in ("user_rules", "manual", "sensitive")
+            and "敏感窗口" not in (r["activity"] or "")
+            and (r["activity"] or "") != "（个人习惯）"
+        ]
         if not rows:
             return ""
         last = rows[-1]
@@ -557,23 +641,38 @@ class Scheduler:
     # ---------------------------------------------------------------- 快轨滑窗
     def live_tail_block(self, now: int | None = None,
                         lookback_sec: int = 1800) -> dict | None:
-        """快轨提醒用：只读最近窗口的 sample 做纯本地规则聚合，不等 VLM 批次。"""
+        """快轨提醒用：只读最近窗口的 sample 做纯本地规则聚合，不等 VLM 批次。
+
+        严格守住「宁可漏报，不可误报」：只要最新采样为空闲或已切回非消耗类，
+        绝不被 min_len 合并吞回前一段娱乐而误报升级。
+        """
         now = int(now or time.time())
         since = now - max(60, int(lookback_sec))
         samples = self.store.samples(since, now + 1)
         if not samples:
             return None
+        if samples[-1]["idle"]:
+            return None
         segs = self._rules_segments(samples)
         if not segs:
             return None
-        merged = aggregate.merge_segments(segs, gap=180, min_len=60)
+        raw_last = segs[-1]
+        if raw_last["category"] not in aggregate.CONSUMING:
+            return None
+
+        # 只合并同类别相邻段（不做 min_len=60 异类吞并），防止把刚切回的工作段吞掉
+        merged = aggregate.merge_segments(segs, gap=180, min_len=0)
         if not merged:
             return None
         last = dict(merged[-1])
+        # 以最近活跃末段窗口（raw_last）确定当前 proc/title，避免切去非豁免标签仍继承旧豁免标题
+        recent_start = max(int(raw_last["start_ts"]), int(last["end_ts"]) - 30)
         procs: dict[str, int] = {}
         titles: dict[tuple[str, str], int] = {}
         for r in samples:
-            if not (int(last["start_ts"]) <= int(r["ts"]) <= int(last["end_ts"])):
+            if not (recent_start <= int(r["ts"]) <= int(last["end_ts"])):
+                continue
+            if r["idle"]:
                 continue
             p = (r["proc"] or "").strip()
             if not p:
@@ -588,7 +687,7 @@ class Scheduler:
             last["title"] = max(pt, key=pt.get)[1] if pt else ""
         else:
             last["title"] = ""
-        last["exempt"] = bool(last.get("exempt", False))
+        last["exempt"] = bool(raw_last.get("exempt", False) or last.get("exempt", False))
         return last
 
     # ---------------------------------------------------------------- 聚合
@@ -624,6 +723,14 @@ class Scheduler:
 
         for b in blocks:
             if b["category"] in ("gap", "unknown"):
+                continue
+            # 跳过人工修正与个人规则锁定段，避免证据投票翻盘
+            if any(
+                (a["source"] if "source" in a.keys() else "") in ("manual", "user_rules")
+                and int(a["end_ts"]) > int(b["start_ts"])
+                and int(a["start_ts"]) < int(b["end_ts"])
+                for a in rows
+            ):
                 continue
             scores: dict[str, float] = {}
             dur_by_cat: dict[str, int] = {}

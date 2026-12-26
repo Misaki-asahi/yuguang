@@ -396,8 +396,96 @@ rules:
                         {"day": today, "first_ts": now - 130, "last": now - 130, "last_level": 1, "l2_today": 1},
                     )
                     self.assertEqual(app.judge.evaluate(blk_fun, now).level, 0)
+
+                    # 4) 冷却期 10 分钟内（例如 6 分钟 = 360s）不得被旧 300s 分支提前重置为 L1
+                    app.store.kv_set(
+                        "cooldown:entertainment",
+                        {"day": today, "first_ts": now - 500, "last": now - 360, "last_level": 3, "l3_today": 1},
+                    )
+                    self.assertEqual(app.judge.evaluate(blk_fun, now).level, 0)
+
+                    # 5) 进程名精确匹配：豁免 chat.exe 不得误伤 wechat.exe
+                    app.judge.add_today_exempt("chat.exe", keyword="", now=now)
+                    blk_wx = dict(blk_fun, proc="wechat.exe")
+                    self.assertEqual(app.judge.evaluate(blk_wx, now + 700).level, 1)
                 finally:
                     app.store.close()
+
+    def test_fast_track_return_to_work_no_false_alert_and_cloud_privacy_isolation(self):
+        from focuspet.analyze import vlm
+        from focuspet.analyze.rules import RuleSet
+        from focuspet.analyze.scheduler import Scheduler
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            def_p = t / "rules.yaml"
+            usr_p = t / "user_rules.yaml"
+            def_p.write_text(
+                """
+version: 1
+rules:
+  - id: r_game
+    when: {proc: [Game.exe]}
+    then: {category: entertainment, weight: 0.9, activity: 玩游戏}
+  - id: r_code
+    when: {proc: [Code.exe]}
+    then: {category: deep_work, weight: 0.95, activity: 写代码}
+""",
+                encoding="utf-8",
+            )
+            rs = RuleSet(def_p, user_path=usr_p)
+            rs.upsert_user_rule("SecretTool.exe", "deep_work", keyword="")
+            cfg = copy.deepcopy(config.DEFAULTS)
+            cfg["analyze"]["mode"] = "local"
+            cfg["analyze"]["endpoint"] = "http://127.0.0.1:11434/v1"
+            cfg["analyze"]["model"] = "qwen2-vl"
+
+            with patch.object(config, "PENDING_JSONL", t / "pending.jsonl"):
+                store = Store(t / "iso.db")
+                try:
+                    t0 = _ts(14, 0)
+                    store.set_goal("写文档", ts=t0 - 60, kind="work")
+
+                    # 1) 玩 6 分钟游戏后切回写代码仅 20 秒：快轨绝不能把刚切回的工作吞进游戏段误报
+                    samples = [(t0 + s, "Game.exe", "Game", None, None, 0, 0, 1) for s in range(0, 360, 5)]
+                    samples += [(t0 + 360 + s, "Code.exe", "main.py", None, None, 0, 0, 1) for s in range(0, 25, 5)]
+                    store.bulk_insert_samples(samples)
+                    sched = Scheduler(cfg, store, rs)
+                    self.assertIsNone(sched.live_tail_block(now=t0 + 385))
+
+                    # 2) P0-3：个人规则段、手工纠错段、敏感窗口均不得发送给 match_goal / review_low_confidence
+                    day = day_of(t0)
+                    store.insert_analysis("b1", [
+                        {"start_ts": t0, "end_ts": t0 + 300, "category": "deep_work",
+                         "activity": "（个人习惯）", "on_task": 1, "confidence": 1.0,
+                         "evidence": "个人规则", "source": "user_rules"},
+                        {"start_ts": t0 + 300, "end_ts": t0 + 600, "category": "unknown",
+                         "activity": "敏感窗口（不记录细节）", "on_task": None, "confidence": 1.0,
+                         "evidence": "敏感", "source": "sensitive"},
+                    ])
+                    store.replace_blocks(day, [
+                        {"start_ts": t0, "end_ts": t0 + 300, "category": "deep_work",
+                         "activity": "（个人习惯）", "on_task": 1, "confidence": 0.4},
+                        {"start_ts": t0 + 300, "end_ts": t0 + 600, "category": "unknown",
+                         "activity": "敏感窗口（不记录细节）", "on_task": None, "confidence": 1.0},
+                    ])
+                    with (
+                        patch.object(vlm, "analyze", side_effect=AssertionError("受保护段不应调用 vlm.analyze")),
+                        patch.object(vlm, "match_goal", side_effect=AssertionError("受保护/敏感段不应调用 match_goal")),
+                    ):
+                        self.assertEqual(sched.review_low_confidence(day), 0)
+                        self.assertEqual(sched.match_goal(day), 0)
+
+                    # 3) _fill_holes 降级保护分支不丢失 [cursor, ms) 前半段
+                    segs_in = [{"start_ts": 1000, "end_ts": 1900, "category": "deep_work",
+                                "activity": "写代码", "confidence": 0.8, "_target": True}]
+                    vlm_out = [{"start_ts": 1300, "end_ts": 1600, "category": "life",
+                                "activity": "整理笔记", "confidence": 0.8}]
+                    filled = Scheduler._fill_holes(segs_in, vlm_out, trust_vlm_volatile=False)
+                    self.assertEqual([(x["start_ts"], x["end_ts"]) for x in filled],
+                                     [(1000, 1300), (1300, 1600), (1600, 1900)])
+                finally:
+                    store.close()
 
 
 if __name__ == "__main__":

@@ -412,27 +412,91 @@ class Store:
             ).fetchall()
         return [str(r["date"]) for r in rows if r["date"]]
 
-    def latest_sample(self, max_age_sec: int = 600) -> sqlite3.Row | None:
-        """返回最近一条采样记录（超出 max_age_sec 视为过期返回 None）。"""
+    def latest_sample(self, max_age_sec: int = 600,
+                      exclude_procs: tuple[str, ...] | None = None) -> sqlite3.Row | None:
+        """返回最近一条采样记录（可选排除自身进程，超出 max_age_sec 返回 None）。"""
         since = int(time.time()) - max(30, int(max_age_sec))
         with self._lock:
+            if exclude_procs:
+                excl = tuple(p.lower() for p in exclude_procs if p)
+                placeholders = ",".join("?" for _ in excl)
+                return self.conn.execute(
+                    f"SELECT * FROM sample WHERE ts >= ? AND idle = 0 AND sensitive = 0"
+                    f" AND proc IS NOT NULL AND proc <> '' AND LOWER(proc) NOT IN ({placeholders})"
+                    " ORDER BY ts DESC, id DESC LIMIT 1",
+                    (since, *excl),
+                ).fetchone()
             return self.conn.execute(
                 "SELECT * FROM sample WHERE ts >= ? ORDER BY ts DESC, id DESC LIMIT 1",
                 (since,),
             ).fetchone()
 
-    def set_block_category(self, block_id: int, category: str) -> None:
-        """改一个时间块的分类（同时把它覆盖的 analysis 行一起改，否则下次 rebuild 会抹掉）。"""
+    def is_protected_range(self, day: str, start_ts: int, end_ts: int) -> bool:
+        """该时间段是否包含个人规则、手工纠错或敏感窗口（严禁再送云端模型或被覆盖）。"""
         with self._lock:
             row = self.conn.execute(
-                "SELECT start_ts, end_ts FROM block WHERE id=?", (int(block_id),)).fetchone()
+                "SELECT 1 FROM analysis WHERE date = ? AND start_ts < ? AND end_ts > ?"
+                " AND (source IN ('user_rules', 'manual', 'sensitive')"
+                "      OR activity LIKE '敏感窗口%' OR activity = '（个人习惯）')"
+                " LIMIT 1",
+                (day, int(end_ts), int(start_ts)),
+            ).fetchone()
+        return row is not None
+
+    def set_block_category(
+        self,
+        block_id: int,
+        category: str,
+        on_task="auto",
+        activity: str | None = None,
+        evidence: str | None = None,
+    ) -> None:
+        """改一个时间块的分类：同步重算 on_task、提升置信度并标记 manual，防止复核覆盖。"""
+        from .. import goalkind
+        from ..analyze import aggregate
+
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT date, start_ts, end_ts, activity, on_task FROM block WHERE id=?",
+                (int(block_id),),
+            ).fetchone()
             if row is None:
                 return
-            self.conn.execute("UPDATE block SET category=? WHERE id=?",
-                              (category, int(block_id)))
+            st, et = int(row["start_ts"]), int(row["end_ts"])
+            old_act = str(row["activity"] or "")
+            new_act = activity if activity is not None else (
+                f"人工修正：{aggregate.label(category)}"
+                if (not old_act or old_act in ("未识别", "（个人习惯）"))
+                else old_act
+            )
+            if on_task == "auto":
+                goal_row = self.conn.execute(
+                    "SELECT * FROM goal WHERE date=? AND started_ts <= ?"
+                    " ORDER BY started_ts DESC, id DESC LIMIT 1",
+                    (row["date"], st),
+                ).fetchone()
+                if not goal_row:
+                    new_ot = None
+                elif category not in aggregate.PRODUCTIVE and category not in aggregate.CONSUMING:
+                    new_ot = None
+                else:
+                    gk = goal_row["kind"] if "kind" in goal_row.keys() else "auto"
+                    new_ot = 1 if goalkind.allows(gk, goal_row["text"], category) else 0
+            elif on_task is None:
+                new_ot = None
+            else:
+                new_ot = 1 if bool(on_task) else 0
+
+            ev_txt = evidence if evidence is not None else f"人工修正为「{aggregate.label(category)}」"
             self.conn.execute(
-                "UPDATE analysis SET category=? WHERE start_ts>=? AND start_ts<?",
-                (category, int(row["start_ts"]), int(row["end_ts"])))
+                "UPDATE block SET category=?, activity=?, on_task=?, confidence=1.0 WHERE id=?",
+                (category, new_act, new_ot, int(block_id)),
+            )
+            self.conn.execute(
+                "UPDATE analysis SET category=?, activity=?, on_task=?, confidence=1.0,"
+                " source='manual', evidence=? WHERE start_ts < ? AND end_ts > ?",
+                (category, new_act, new_ot, ev_txt, et, st),
+            )
             self.conn.commit()
 
     def set_block_on_task(self, start_ts: int, end_ts: int, on_task: bool) -> int:

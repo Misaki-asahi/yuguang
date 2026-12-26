@@ -39,7 +39,7 @@
     letter-spacing:-0.01em; color:var(--ink);
   }
   .head-meta{margin:6px 0 0; font-size:var(--fs-1); color:var(--muted)}
-  .nav-links{display:flex; align-items:center; gap:14px; flex-wrap:wrap; font-size:var(--fs-1)}
+  .nav-links{display:flex; align-items:center; gap:10px; flex-wrap:wrap; font-size:var(--fs-1)}
   .nav-links a{
     color:var(--sub); padding:4px 10px; border:1px solid var(--line);
     border-radius:6px; background:var(--surface); text-decoration:none;
@@ -48,7 +48,7 @@
   .nav-links a:hover{border-color:var(--navy); color:var(--navy); text-decoration:none}
   .nav-links .tag-static{color:var(--muted)}
 
-  /* ---------- 一句话结论（无框、纯排版层级） ---------- */
+  /* ---------- 一句话结论 ---------- */
   .verdict{padding:24px 0 22px}
   .verdict .line{
     margin:0 0 6px; font-size:var(--fs-3); font-weight:700; line-height:1.45;
@@ -56,7 +56,7 @@
   }
   .verdict .sub{margin:0; font-size:var(--fs-2); color:var(--sub)}
 
-  /* ---------- 素纸账目带（一层白底 + 细竖线，无卡片套娃与悬停上浮） ---------- */
+  /* ---------- 素纸账目带 ---------- */
   .metrics{
     display:grid; grid-template-columns:repeat(5, minmax(0, 1fr));
     background:var(--surface); border:1px solid var(--line); border-radius:8px;
@@ -92,20 +92,21 @@
     color:var(--muted); font-variant-numeric:tabular-nums; transform:translateX(-50%);
   }
   .ruler i:first-child{transform:none}
+  .ruler i.end{left:auto; right:0; transform:none}
   .track{
     position:relative; height:52px; border-radius:6px; overflow:hidden;
-    background:#EFEFEA; border:1px solid var(--line);
+    background:#F2F3EF; border:1px solid var(--line);
   }
   .tick{
-    position:absolute; top:0; bottom:0; width:1px; background:#E1E4DF;
+    position:absolute; top:0; bottom:0; width:1px; background:#E2E5E0;
     pointer-events:none;
   }
   .blk{
     position:absolute; top:0; bottom:0; display:block; text-decoration:none;
-    transition:opacity .12s;
+    min-width:2px; transition:opacity .12s;
   }
   .blk:hover{opacity:.86; z-index:2}
-  .blk.gap{background:#DFE2DC}
+  .blk.gap{background:#CDD3CB}
   .legend{display:flex; flex-wrap:wrap; gap:10px 18px; margin-top:14px}
   .legend div{
     display:inline-flex; align-items:center; gap:7px;
@@ -144,26 +145,28 @@
   .lbl-bar-btn.primary:hover{background:#153B52; color:#FFFFFF}
   .lbl-bar-btn.hidden{display:none}
 
-  /* ---------- 明细表（单一平铺账本容器 + 水平分割线） ---------- */
+  /* ---------- 明细表 ---------- */
   .ledger-list{
     background:var(--surface); border:1px solid var(--line); border-radius:8px;
     overflow:hidden;
   }
-  details.row{border-top:1px solid var(--line)}
-  details.row:first-child{border-top:none}
-  details.row.filtered-out{display:none}
-  details.row>summary{
+  .row{border-top:1px solid var(--line)}
+  .row:first-child{border-top:none}
+  .row.filtered-out{display:none}
+  details.row>summary,.row-gap{
     display:grid; grid-template-columns:104px 10px minmax(0,1fr) 88px 16px;
-    gap:14px; align-items:center; padding:12px 18px; cursor:pointer; list-style:none;
-    transition:background .12s;
+    gap:14px; align-items:center; padding:12px 18px;
   }
+  details.row>summary{cursor:pointer; list-style:none; transition:background .12s}
   details.row>summary::-webkit-details-marker{display:none}
   details.row>summary:hover{background:#FAFBF9}
   details.row[open]>summary{background:var(--surface-alt); border-bottom:1px solid var(--line)}
+  .row-gap{background:#FAFBF9; color:var(--muted)}
   .t{font-size:var(--fs-1); color:var(--muted); font-variant-numeric:tabular-nums; white-space:nowrap}
   .what{min-width:0; display:flex; align-items:baseline; gap:8px; flex-wrap:wrap}
   .what b{font-size:var(--fs-2); color:var(--ink); font-weight:600; white-space:nowrap}
   .what span{font-size:var(--fs-2); color:var(--sub); word-break:break-word}
+  .row-gap .what b,.row-gap .what span{color:var(--muted); font-weight:400}
   .d{font-size:var(--fs-1); color:var(--sub); text-align:right; font-variant-numeric:tabular-nums; white-space:nowrap}
   .chev{
     width:0; height:0; justify-self:center;
@@ -203,7 +206,7 @@
   }
   .lbl-row{display:flex; flex-wrap:wrap; gap:6px; align-items:center; margin-bottom:8px}
   .lbl-row:last-child{margin-bottom:0}
-  .lbl-kw-row.hidden{display:none}
+  .lbl-kw-row.hidden,.lbl-undo.hidden{display:none}
   .lbl-cap{font-size:var(--fs-1); color:var(--muted); margin-right:2px; font-weight:600}
   .lbl-btn,.lbl-ot{
     border:1px solid var(--line-strong); background:var(--surface); color:var(--sub);
@@ -213,6 +216,7 @@
   .lbl-btn:hover,.lbl-ot:hover{border-color:var(--navy); color:var(--navy)}
   .lbl-btn.active,.lbl-ot.active{background:var(--navy); border-color:var(--navy); color:#FFFFFF; font-weight:600}
   .lbl-btn.clear{color:var(--muted)}
+  .lbl-btn.lbl-undo{color:var(--amber); border-color:#D9B79A}
   .lbl-note,.lbl-kw{
     flex:1; min-width:160px; max-width:300px; border:1px solid var(--line-strong); border-radius:6px;
     padding:4px 9px; font-size:var(--fs-1); color:var(--ink); background:var(--surface);
@@ -222,7 +226,7 @@
   .lbl-msg.ok{color:var(--ok); font-weight:600}
   .lbl-msg.warn{color:var(--amber); font-weight:600}
 
-  /* ---------- 底部建议（平实素底，无暖渐变无装饰竖条） ---------- */
+  /* ---------- 底部建议 ---------- */
   .suggest{
     background:var(--surface-alt); border:1px solid var(--line); border-radius:8px;
     padding:18px 22px; margin-bottom:28px;
@@ -252,12 +256,12 @@
     .metric:nth-child(1),.metric:nth-child(2){border-top:none}
     .metric:nth-child(even){border-left:1px solid var(--line)}
     .metric:last-child:nth-child(odd){grid-column:1 / -1}
-    details.row>summary{
+    details.row>summary,.row-gap{
       grid-template-columns:86px 8px minmax(0,1fr) auto 14px;
       gap:8px; padding:11px 12px;
     }
     .ev{grid-template-columns:1fr; padding:14px 12px}
-    .ruler i:nth-child(even){display:none}
+    .ruler i:nth-child(even):not(.end){display:none}
   }
 </style>
 </head>
@@ -313,53 +317,90 @@
   </footer>
 
 </main>
-<div class="lightbox" id="shotLightbox"></div>
+<div class="lightbox" id="shotLightbox" role="dialog" aria-modal="true" aria-label="放大截图" tabindex="-1"></div>
 <script>
 (function(){
   var lb = document.getElementById('shotLightbox');
+  var lastFocus = null;
   if(lb){
     var lbImg = document.createElement('img');
     lbImg.alt = '放大截图';
     lb.appendChild(lbImg);
+    function openLb(img){
+      lastFocus = document.activeElement;
+      lbImg.src = img.src;
+      lb.classList.add('open');
+      lb.focus();
+    }
+    function closeLb(){
+      if(!lb.classList.contains('open')) return;
+      lb.classList.remove('open');
+      if(lastFocus && typeof lastFocus.focus === 'function') lastFocus.focus();
+    }
     document.addEventListener('click', function(e){
       if(e.target && e.target.tagName === 'IMG' && e.target.closest('.ev')){
-        lbImg.src = e.target.src;
-        lb.classList.add('open');
+        openLb(e.target);
       } else if(e.target === lb || e.target === lbImg){
-        lb.classList.remove('open');
+        closeLb();
       }
     });
     document.addEventListener('keydown', function(e){
-      if(e.key === 'Escape') lb.classList.remove('open');
+      if(e.key === 'Escape') closeLb();
+      if((e.key === 'Enter' || e.key === ' ') && e.target && e.target.tagName === 'IMG' && e.target.closest('.ev')){
+        e.preventDefault();
+        openLb(e.target);
+      }
     });
   }
 
   var filterBar = document.getElementById('filterBar');
   var emptyTip = document.getElementById('filterEmpty');
+  var currentFilter = 'all';
   function applyFilter(mode){
+    currentFilter = mode || currentFilter || 'all';
     var shown = 0;
-    document.querySelectorAll('#blockList details.row').forEach(function(row){
+    document.querySelectorAll('#blockList .row').forEach(function(row){
       var cat = row.getAttribute('data-cat') || '';
       var isGap = row.getAttribute('data-gap') === '1';
-      var isCal = Boolean(row.querySelector('.lbl-btn.active') || (row.querySelector('.lbl-tag.show')));
+      var isCal = Boolean(row.querySelector('.lbl-btn.active') || row.querySelector('.lbl-tag.show'));
       var ok = true;
-      if(mode === 'consume') ok = !isGap && (cat === 'entertainment' || cat === 'aimless');
-      else if(mode === 'unknown') ok = !isGap && cat === 'unknown';
-      else if(mode === 'calibrated') ok = !isGap && isCal;
+      if(currentFilter === 'consume') ok = !isGap && (cat === 'entertainment' || cat === 'aimless');
+      else if(currentFilter === 'unknown') ok = !isGap && cat === 'unknown';
+      else if(currentFilter === 'calibrated') ok = !isGap && isCal;
       row.classList.toggle('filtered-out', !ok);
       if(ok) shown += 1;
     });
     if(emptyTip) emptyTip.classList.toggle('hidden', shown > 0);
   }
+  window.__focuspetApplyFilter = function(){ applyFilter(currentFilter); };
   if(filterBar){
     filterBar.addEventListener('click', function(e){
       var btn = e.target.closest('.flt-btn');
       if(!btn) return;
-      filterBar.querySelectorAll('.flt-btn').forEach(function(b){ b.classList.remove('active'); });
+      filterBar.querySelectorAll('.flt-btn').forEach(function(b){
+        b.classList.remove('active');
+        b.setAttribute('aria-pressed', 'false');
+      });
       btn.classList.add('active');
+      btn.setAttribute('aria-pressed', 'true');
       applyFilter(btn.getAttribute('data-flt') || 'all');
     });
   }
+
+  // 点击时间轴色块跳转时自动取消遮挡筛选并展开对应行
+  document.addEventListener('click', function(e){
+    var link = e.target.closest('a.blk');
+    if(!link) return;
+    var href = link.getAttribute('href') || '';
+    if(href.indexOf('#blk-') !== 0) return;
+    var target = document.getElementById(href.slice(1));
+    if(!target) return;
+    if(target.classList.contains('filtered-out') && filterBar){
+      var allBtn = filterBar.querySelector('[data-flt="all"]');
+      if(allBtn) allBtn.click();
+    }
+    if(target.tagName === 'DETAILS') target.open = true;
+  });
 })();
 </script>
 $label_script

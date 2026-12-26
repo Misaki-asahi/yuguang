@@ -130,10 +130,10 @@ rules:
             def_p.write_text(yaml_default, encoding="utf-8")
 
             rs = RuleSet(def_p, user_path=usr_p)
-            # 1) 旧 learned_* 自动迁移到 user_rules.yaml 且从默认表剔除
+            # 1) 旧 learned_* 自动迁移到 user_rules.yaml，内存中从默认表剔除，且绝不改写仓库默认 rules.yaml
             self.assertEqual(len(rs.rules), 2)
             self.assertEqual(len(rs.list_user_rules()), 1)
-            self.assertNotIn("learned_20261201_1", def_p.read_text(encoding="utf-8"))
+            self.assertEqual(def_p.read_text(encoding="utf-8"), yaml_default)
             self.assertEqual(rs.classify("OldApp.exe", "手册第1页").category, "learning")
 
             # 2) 个人规则压过默认 0.95 高权重规则，但压不过敏感脱敏底线

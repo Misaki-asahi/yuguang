@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import html
 import os
+import threading
 import time
 from datetime import date, timedelta
 from pathlib import Path
@@ -80,9 +81,11 @@ def period_targets(today: date, now_dt, cfg: dict) -> tuple[date, date]:
 def _hm(text: str) -> tuple[int, int]:
     try:
         hh, mm = (int(x) for x in str(text).split(":")[:2])
-        return hh, mm
+        if 0 <= hh <= 23 and 0 <= mm <= 59:
+            return hh, mm
     except Exception:
-        return 21, 0
+        pass
+    return 22, 0
 
 
 def _time(hh: int, mm: int):
@@ -96,7 +99,9 @@ def _metrics_for(store, day: date) -> dict:
     return aggregate.metrics(blocks), bool(blocks)
 
 
-def collect(store, start: date, end: date) -> dict:
+def collect(store, start: date, end: date,
+            kind: str = "weekly", as_of: date | None = None) -> dict:
+    ref_day = as_of or date.today()
     days = []
     d = start
     while d <= end:
@@ -110,19 +115,24 @@ def collect(store, start: date, end: date) -> dict:
     total_min = total("total_minutes")
     productive = total("productive_minutes")
     focus = total("focus_minutes")
+    deep = total("deep_minutes")
     cons = total("consumption_minutes")
     switches = int(sum(x["metrics"]["switches"] for x in days))
     active = [x for x in days if x["has"]]
+    goal_tracked = any(x["metrics"].get("goal_tracked") for x in active)
 
     by_cat: dict[str, float] = {}
     for x in days:
         for c, v in x["metrics"]["by_category"].items():
             by_cat[c] = round(by_cat.get(c, 0.0) + v, 1)
 
-    # 上一个等长周期，用于对比
-    span = (end - start).days + 1
-    p_end = start - timedelta(days=1)
-    p_start = p_end - timedelta(days=span - 1)
+    # 月报对比上一个自然月；周报对比上一个等长 7 天周期
+    if kind == "monthly":
+        p_start, p_end = month_range(start - timedelta(days=1))
+    else:
+        span = (end - start).days + 1
+        p_end = start - timedelta(days=1)
+        p_start = p_end - timedelta(days=span - 1)
     prev_focus = 0.0
     d = p_start
     while d <= p_end:
@@ -133,10 +143,10 @@ def collect(store, start: date, end: date) -> dict:
     best = max(active, key=lambda x: x["metrics"]["focus_minutes"], default=None)
     worst = max(active, key=lambda x: x["metrics"]["consumption_minutes"], default=None)
 
-    elapsed = sum(1 for x in days if x["date"] <= date.today())
+    elapsed = sum(1 for x in days if x["date"] <= ref_day)
     return {
         "start": start, "end": end, "days": days, "active_days": len(active),
-        "elapsed_days": elapsed,
+        "elapsed_days": elapsed, "goal_tracked": goal_tracked, "deep": deep,
         "focus": focus, "consumption": cons, "productive": productive,
         "total": total_min, "switches": switches,
         "ratio": (productive / total_min) if total_min else 0.0,
@@ -150,7 +160,7 @@ def collect(store, start: date, end: date) -> dict:
 # ------------------------------------------------------------------ 文案
 def _cmp_text(cur: float, prev: float, unit: str) -> str:
     if prev <= 0:
-        return f"上一次没有可比数据"
+        return "上一次没有可比数据"
     diff = cur - prev
     if abs(diff) < 10:
         return f"和{unit}基本持平"
@@ -158,6 +168,11 @@ def _cmp_text(cur: float, prev: float, unit: str) -> str:
 
 
 def summary_line(data: dict, unit: str) -> str:
+    if data["active_days"] > 0 and not data.get("goal_tracked", True):
+        return (
+            f"这段时间未声明目标，专注未统计"
+            f"（深度工作 {aggregate.fmt_duration(data.get('deep', 0))}）。"
+        )
     return f"这段时间专注 {aggregate.fmt_duration(data['focus'])}，{_cmp_text(data['focus'], data['prev_focus'], unit)}。"
 
 
@@ -176,8 +191,12 @@ def suggestion(data: dict) -> str:
 def _cards(data: dict, kind: str) -> str:
     per_day = aggregate.fmt_duration(data["daily_focus"])
     cons_cls = "is-consume" if data["consumption"] > 0 else ""
+    if data["active_days"] > 0 and not data.get("goal_tracked", True):
+        focus_card = ("", "未统计", "总专注", f"未声明目标 · 深度工作 {aggregate.fmt_duration(data.get('deep', 0))}")
+    else:
+        focus_card = ("is-focus", aggregate.fmt_duration(data["focus"]), "总专注", f"日均 {per_day}")
     items = [
-        ("is-focus", aggregate.fmt_duration(data["focus"]), "总专注", f"日均 {per_day}"),
+        focus_card,
         (cons_cls, aggregate.fmt_duration(data["consumption"]), "总消耗", "娱乐 + 无目的浏览"),
         ("", f"{data['ratio'] * 100:.0f}%", "有效比", "生产性 ÷ 在电脑前"),
         ("", f"{data['switches']} 次", "切换次数", f"日均 {data['switches'] / max(1, data['active_days']):.0f} 次"),
@@ -224,7 +243,7 @@ def _chart(data: dict, kind: str) -> str:
         tip = (f'{x["date"].strftime("%m-%d")} 专注 {aggregate.fmt_duration(f)}，'
                f'消耗 {aggregate.fmt_duration(c)}')
         cols.append(
-            f'<div class="{cls}" title="{_esc(tip)}">'
+            f'<div class="{cls}" title="{_esc(tip)}" aria-label="{_esc(tip)}">'
             f'<div class="bar">'
             f'<div class="seg focus" style="height:{fh:.1f}%"></div>'
             f'<div class="seg cons" style="height:{ch:.1f}%"></div>'
@@ -250,15 +269,15 @@ def _categories(data: dict) -> str:
     return "\n".join(out)
 
 
-def _table(data: dict, kind: str) -> str:
+def _table(data: dict, kind: str, as_of: date | None = None) -> str:
     rows = []
-    today = date.today()
+    ref_day = as_of or date.today()
     reports_dir = Path(config.REPORTS)
     for x in data["days"]:
         m = x["metrics"]
         d = x["date"]
         label = f'{d.strftime("%m-%d")}　周{WEEKDAY_CN[d.weekday()]}'
-        if d > today:                     # 还没到的日子不列，免得看着像"零产出"
+        if d > ref_day:                     # 还没到的日子不列，免得看着像"零产出"
             continue
         if kind == "monthly" and not x["has"]:
             continue
@@ -268,8 +287,9 @@ def _table(data: dict, kind: str) -> str:
             if (reports_dir / f"{day_str}.html").exists()
             else label
         )
+        focus_txt = aggregate.fmt_duration(m["focus_minutes"]) if m.get("goal_tracked", True) else "未统计"
         rows.append(
-            f'<tr><td>{day_cell}</td><td>{aggregate.fmt_duration(m["focus_minutes"])}</td>'
+            f'<tr><td>{day_cell}</td><td>{focus_txt}</td>'
             f'<td>{aggregate.fmt_duration(m["consumption_minutes"])}</td>'
             f'<td>{m["switches"]}</td><td>{m["effective_ratio"] * 100:.0f}%</td></tr>')
     if not rows:
@@ -296,12 +316,16 @@ def render_period(cfg: dict, store, kind: str = "weekly", today: date | None = N
         period_cn = "本月"
         unit = "上个月"
 
-    data = collect(store, start, end)
+    data = collect(store, start, end, kind=kind, as_of=today)
     best = data["best"]
     best_text = ""
     if best:
-        best_text = (f'最专注的一天是 {best["date"].strftime("%m-%d")}，'
-                     f'{aggregate.fmt_duration(best["metrics"]["focus_minutes"])}。')
+        if best["metrics"].get("goal_tracked", True):
+            best_text = (f'最专注的一天是 {best["date"].strftime("%m-%d")}，'
+                         f'{aggregate.fmt_duration(best["metrics"]["focus_minutes"])}。')
+        elif best["metrics"].get("deep_minutes", 0) > 0:
+            best_text = (f'深度工作最多的是 {best["date"].strftime("%m-%d")}，'
+                         f'{aggregate.fmt_duration(best["metrics"]["deep_minutes"])}。')
     worst = data["worst"]
     if worst and worst["metrics"]["consumption_minutes"] > 0:
         best_text += (f' 消耗最多的是 {worst["date"].strftime("%m-%d")}，'
@@ -317,9 +341,10 @@ def render_period(cfg: dict, store, kind: str = "weekly", today: date | None = N
         summary=_esc(summary_line(data, unit)),
         sub=_esc(best_text or "这个周期还没有可对比的数据。"),
         cards=_cards(data, kind),
+        chart_cls="is-month" if kind == "monthly" else "is-week",
         chart=_chart(data, kind),
         categories=_categories(data),
-        table=_table(data, kind),
+        table=_table(data, kind, as_of=today),
         suggestion=_esc(suggestion(data)),
         version=_esc(cfg["app"].get("version", "0.2.0")),
         footer_right=f"生成于 {time.strftime('%Y-%m-%d %H:%M')}",
@@ -328,7 +353,7 @@ def render_period(cfg: dict, store, kind: str = "weekly", today: date | None = N
     folder = Path(config.REPORTS)
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / name
-    tmp = folder / f".{name}.tmp"
+    tmp = folder / f".{name}.{os.getpid()}.{threading.get_ident()}.tmp"
     tmp.write_text(out, encoding="utf-8")
     os.replace(tmp, path)
     log.info("汇总已生成：%s（%s → %s）", path, start, end)

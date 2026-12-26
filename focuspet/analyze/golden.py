@@ -842,14 +842,14 @@ def _archive_shot(item: dict) -> bool:
     if not shot_ref:
         return False
     data_dir = Path(config.DATA).resolve()
-    if shot_ref.startswith("golden_shots/"):
-        return (data_dir / shot_ref).is_file()
-
     src = (data_dir / shot_ref).resolve()
     try:
-        src.relative_to(data_dir)
+        rel = src.relative_to(data_dir)
     except ValueError:
+        item["shot_ref"] = None
         return False
+    if rel.as_posix().startswith("golden_shots/"):
+        return src.is_file()
     if not src.is_file():
         return False
 
@@ -1015,12 +1015,8 @@ def archive_existing_shots(golden_path: Path | str | None = None) -> dict:
 
 
 def _extract_keyword(title: str) -> str:
-    t = re.sub(r"\s*和另外\s*\d+\s*个页面", "", (title or "").strip())
-    for sep in (" - ", " · ", " — ", " | "):
-        if sep in t:
-            t = t.split(sep)[0].strip()
-            break
-    return t.strip()[:16]
+    from .rules import extract_keyword
+    return extract_keyword(title)
 
 
 def import_labels(

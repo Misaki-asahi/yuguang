@@ -6,6 +6,10 @@
 """
 from __future__ import annotations
 
+from pathlib import Path
+
+_CHECK_SVG = (Path(__file__).resolve().parents[1] / "assets" / "check.svg").as_posix()
+
 APP_STYLE = """
 QWidget {
     background-color: #F6F7F5;
@@ -238,6 +242,25 @@ QCheckBox {
     color: #171B21;
     font-size: 13px;
 }
+QCheckBox::indicator {
+    width: 15px;
+    height: 15px;
+    border: 1px solid #9AA39C;
+    border-radius: 3px;
+    background-color: #FFFFFF;
+}
+QCheckBox::indicator:hover {
+    border-color: #1B4965;
+}
+QCheckBox::indicator:checked {
+    background-color: #1B4965;
+    border-color: #1B4965;
+    image: url("__CHECK_SVG__");
+}
+QScrollArea {
+    border: none;
+    background: transparent;
+}
 
 QGroupBox {
     background-color: #FFFFFF;
@@ -342,4 +365,4 @@ QMenu::separator {
     background: #DFE3DE;
     margin: 4px 8px;
 }
-"""
+""".replace("__CHECK_SVG__", _CHECK_SVG)

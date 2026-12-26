@@ -164,8 +164,10 @@ def load(path: Path | str | None = None) -> dict:
 def save(cfg: dict, path: Path | str | None = None) -> None:
     path = Path(path) if path else CONFIG_PATH
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
         yaml.safe_dump(cfg, f, allow_unicode=True, sort_keys=False)
+    os.replace(tmp, path)
 
 
 def env_key(cfg: dict) -> str:
