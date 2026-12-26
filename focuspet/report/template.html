@@ -6,7 +6,7 @@
 <title>$title</title>
 <style>
   :root{
-    --ink:#1B2432; --sub:#526074; --muted:#8391A5; --navy:#1D4B75;
+    --ink:#1B2432; --sub:#4B596B; --muted:#5B6A7E; --navy:#1D4B75;
     --teal:#2A9D8F; --accent:#B45309; --orange:#E07A28;
     --line:#E3EAF2; --bg:#F4F7FA; --card:#FFFFFF;
   }
@@ -22,14 +22,11 @@
   /* ---------- 头部刊头卡片 ---------- */
   .head{
     position:relative; overflow:hidden;
-    background:var(--card); border:1px solid var(--line); border-radius:14px;
+    background:linear-gradient(135deg,#FFFFFF 0%,#F7FAFD 65%,#FFF9F1 100%);
+    border:1px solid #DCE5F0; border-radius:14px;
     padding:26px 30px 24px; margin-bottom:20px;
     display:flex; justify-content:space-between; align-items:flex-end; gap:24px;
     box-shadow:0 4px 16px rgba(16,32,56,.04);
-  }
-  .head::before{
-    content:""; position:absolute; left:0; right:0; top:0; height:4px;
-    background:linear-gradient(90deg,var(--navy),var(--teal) 55%,var(--orange));
   }
   .brand{color:var(--accent);font-size:12.5px;font-weight:700;letter-spacing:.14em;margin-bottom:8px}
   .head h1{font-size:32px;margin:0;font-weight:700;letter-spacing:.01em;color:var(--ink)}
@@ -42,10 +39,10 @@
 
   /* ---------- 一句话结论 ---------- */
   .conclusion{
-    background:linear-gradient(135deg,#FFFFFF 0%,#FFFBF5 100%);
-    border:1px solid #EFE2D2; border-left:4px solid var(--accent);
+    background:linear-gradient(135deg,#FFFFFF 0%,#FFF8EE 100%);
+    border:1px solid #ECD8BE;
     padding:20px 26px; border-radius:12px;
-    box-shadow:0 2px 10px rgba(180,83,9,.04);
+    box-shadow:0 2px 10px rgba(180,83,9,.05);
     margin-bottom:20px;
   }
   .conclusion .line{font-size:19px;font-weight:600;line-height:1.55;margin:0 0 6px;color:var(--ink)}
@@ -54,16 +51,14 @@
   /* ---------- 指标卡 ---------- */
   .cards{display:grid;grid-template-columns:repeat(5,1fr);gap:12px;margin-bottom:26px}
   .card{
-    position:relative; overflow:hidden;
     background:var(--card); border:1px solid var(--line); border-radius:10px;
     padding:16px 16px 14px; box-shadow:0 2px 8px rgba(16,32,56,.03);
     transition:transform .16s ease, box-shadow .16s ease;
   }
-  .card::before{content:"";position:absolute;left:0;right:0;top:0;height:3px;background:var(--navy)}
-  .card:nth-child(2)::before{background:var(--orange)}
-  .card:nth-child(3)::before{background:var(--teal)}
-  .card:nth-child(4)::before{background:#5B7C99}
-  .card:nth-child(5)::before{background:#7C6EE6}
+  .card:nth-child(2){background:#FFFBF7;border-color:#F1DFCB}
+  .card:nth-child(2) b{color:#B85814}
+  .card:nth-child(3){background:#F7FCFB;border-color:#D4ECE8}
+  .card:nth-child(3) b{color:#1C7A6F}
   .card:hover{transform:translateY(-2px);box-shadow:0 6px 18px rgba(16,32,56,.07)}
   .card b{display:block;font-size:21px;font-weight:700;color:var(--navy);
           margin-bottom:4px;font-variant-numeric:tabular-nums}
@@ -254,12 +249,14 @@
   </footer>
 
 </main>
-<div class="lightbox" id="shotLightbox"><img alt="放大截图"></div>
+<div class="lightbox" id="shotLightbox"></div>
 <script>
 (function(){
   var lb = document.getElementById('shotLightbox');
   if(!lb) return;
-  var lbImg = lb.querySelector('img');
+  var lbImg = document.createElement('img');
+  lbImg.alt = '放大截图';
+  lb.appendChild(lbImg);
   document.addEventListener('click', function(e){
     if(e.target && e.target.tagName === 'IMG' && e.target.closest('.ev')){
       lbImg.src = e.target.src;
