@@ -1,6 +1,10 @@
 <div align="center">
 
-<img src="focuspet/assets/pet/juyuan/pose.png" width="96" alt="FocusPet Mascot Juyuan" />
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="focuspet/docs/logo-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="focuspet/docs/logo-light.svg" />
+  <img src="focuspet/docs/logo-light.svg" width="120" alt="FocusPet · 余光" />
+</picture>
 
 <h1>FocusPet · 余光</h1>
 
