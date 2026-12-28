@@ -200,16 +200,54 @@ class Scheduler:
                     return True
         return False
 
-    def process_window(
+    def _call_vlm_with_budget(self, wday: str, batch: dict) -> tuple[list[dict] | None, str | None]:
+        """按每次实际尝试预占预算调用视觉模型，防止重试突破每日预算上限。"""
+        import inspect
+
+        est = vlm.estimate_cost(self.cfg, len(batch["frames"]))
+        charged_attempts = 0
+        try:
+            sig = inspect.signature(vlm.analyze)
+            supports_attempt_cb = "on_attempt" in sig.parameters
+        except (TypeError, ValueError):
+            supports_attempt_cb = False
+
+        if supports_attempt_cb:
+            def _on_attempt(_idx: int) -> bool:
+                nonlocal charged_attempts
+                if not self._reserve_budget(wday, est):
+                    return False
+                charged_attempts += 1
+                return True
+
+            out, err = vlm.analyze(self.cfg, batch, on_attempt=_on_attempt)
+            if out is None and charged_attempts == 0:
+                log.warning("今日预算已用完，本批只用规则")
+            elif out is None and err and "未设置 API Key" in err:
+                # 尚未真正发出远端 HTTP 请求的本地配置错误退回预占额度
+                self._refund_budget(wday, est * charged_attempts)
+            return out, err
+
+        # 兼容外部测试将 vlm.analyze mock 为两参数函数
+        if not self._reserve_budget(wday, est):
+            log.warning("今日预算已用完，本批只用规则")
+            return None, "今日预算已用完"
+        out, err = vlm.analyze(self.cfg, batch)
+        if not out:
+            self._refund_budget(wday, est)
+        return out, err
+
+    def compute_window_segments(
         self,
         ws: int,
         we: int,
         protected_ranges: list[tuple[int, int]] | None = None,
         allow_vlm: bool = True,
-    ) -> bool:
+    ) -> list[dict] | None:
+        """计算单个窗口的分析段但不写库；无采样返回 None。"""
         samples = self.store.samples(ws, we)
         if not samples:
-            return False
+            return None
 
         # 合并调用方传入与库中现存的重叠受保护区间（含跨窗口起点段及兼容旧行），严禁送给 VLM
         prot: list[tuple[int, int]] = list(protected_ranges or [])
@@ -266,42 +304,65 @@ class Scheduler:
                 batch = self._build_batch(ws, we, sub, focus=targets)
                 if batch and batch["frames"]:
                     wday = day_of(ws)
-                    est = vlm.estimate_cost(self.cfg, len(batch["frames"]))
-                    if self._reserve_budget(wday, est):
-                        out, err = vlm.analyze(self.cfg, batch)
-                        if out:
-                            trust_vol = bool(self.cfg["analyze"].get("trust_vlm_volatile", False))
-                            segs = self._fill_holes(segs, out, trust_vlm_volatile=trust_vol)
-                            # 强制校验目标生效口径：无目标时段严禁由模型写出 true/false 污染 goal_tracked
-                            for seg in segs:
-                                if seg.get("source") == "vlm":
-                                    if not self.store.active_goal(int(seg["start_ts"])):
-                                        seg["on_task"] = None
-                                    elif seg["category"] not in (aggregate.PRODUCTIVE | aggregate.CONSUMING):
-                                        seg["on_task"] = None
-                            try:
-                                self._record_unknowns(out, sub)
-                            except Exception:
-                                log.debug("记录未知段失败", exc_info=True)
-                        else:
-                            self._refund_budget(wday, est)
-                            log.warning("补未知段失败，本批保留规则结果：%s", err)
-                    else:
-                        log.warning("今日预算已用完，本批只用规则")
+                    out, err = self._call_vlm_with_budget(wday, batch)
+                    if out:
+                        trust_vol = bool(self.cfg["analyze"].get("trust_vlm_volatile", False))
+                        segs = self._fill_holes(segs, out, trust_vlm_volatile=trust_vol)
+                        # 强制校验目标生效口径：无目标时段严禁由模型写出 true/false 污染 goal_tracked
+                        for seg in segs:
+                            if seg.get("source") == "vlm":
+                                if not self.store.active_goal(int(seg["start_ts"])):
+                                    seg["on_task"] = None
+                                elif seg["category"] not in (aggregate.PRODUCTIVE | aggregate.CONSUMING):
+                                    seg["on_task"] = None
+                        try:
+                            self._record_unknowns(out, sub)
+                        except Exception:
+                            log.debug("记录未知段失败", exc_info=True)
+                    elif err and err != "今日预算已用完":
+                        log.warning("补未知段失败，本批保留规则结果：%s", err)
 
         if prot:
             segs = self._subtract_ranges(segs, prot)
+        return segs
+
+    def process_window(
+        self,
+        ws: int,
+        we: int,
+        protected_ranges: list[tuple[int, int]] | None = None,
+        allow_vlm: bool = True,
+        commit: bool = True,
+    ):
+        segs = self.compute_window_segments(
+            ws, we, protected_ranges=protected_ranges, allow_vlm=allow_vlm
+        )
+        if not commit:
+            return segs
+        if segs is None:
+            return False
         if segs:
             # 落库前在 store 事务锁内再次核验最新受保护区间，防止 VLM 耗时期间并发写入人工纠错产生双行
             self.store.insert_analysis_trimming_locked(f"{ws}-{we}", segs, ws, we)
         return True
 
     # ---------------------------------------------------------------- 补洞
+    @staticmethod
+    def _is_locked_row(r) -> bool:
+        src = (r["source"] or "")
+        act = str(r["activity"] or "")
+        return (
+            src in aggregate.LOCKED_SOURCES
+            or act.startswith("敏感窗口")
+            or act == "（个人习惯）"
+        )
+
     def fill_unknowns(self, hours: int = 2, max_attempts: int = 3,
                       force: bool = False) -> int:
         """把最近 hours 小时里仍是 unknown 的窗口重跑一遍（会再调一次模型）。
 
-        全过程在调度单飞锁内执行，且绝不先删 manual/sensitive 行或把它们送入 VLM。
+        全过程在调度单飞锁内执行：双向扩展覆盖跨边界未锁定行，先在内存中算完新段确认有改善，
+        再单事务原子替换非受保护行，绝不先删后算，崩溃或中断也不丢原有数据。
         """
         with self._run_lock:
             if not self._vlm_allowed():
@@ -332,55 +393,70 @@ class Scheduler:
                 tries = int(self.store.kv_get(key, 0) or 0)
                 if not force and tries >= max_attempts:
                     continue
-                # 若曾调小批次（如 15 分钟改 5 分钟），旧分析行可能长于当前 batch_sec；
-                # 必须扩展重跑终点至所有起点落入区间内旧行的最大 end_ts，按 batch_sec 分片重跑，严禁截断尾部采样。
-                eff_we = we
-                before = self.store.analysis_window(ws, eff_we)
-                while before:
-                    max_end = min(day_end, max(int(r["end_ts"]) for r in before))
-                    if max_end <= eff_we:
+                # 双向扩展覆盖所有与窗口重叠的非锁定旧分析行，防止跨起点/跨终点行残留产生重叠双行
+                eff_ws, eff_we = ws, we
+                while True:
+                    ov_rows = self.store.analysis_overlapping(eff_ws, eff_we)
+                    unlocked = [r for r in ov_rows if not self._is_locked_row(r)]
+                    if not unlocked:
                         break
-                    eff_we = max_end
-                    before = self.store.analysis_window(ws, eff_we)
-                overlapping_prot = [
-                    dict(r) for r in self.store.analysis_overlapping(ws, eff_we)
-                    if (r["source"] or "") in aggregate.LOCKED_SOURCES
-                    or str(r["activity"] or "").startswith("敏感窗口")
-                    or str(r["activity"] or "") == "（个人习惯）"
-                ]
+                    min_st = max(day_start, min(int(r["start_ts"]) for r in unlocked))
+                    max_et = min(day_end, max(int(r["end_ts"]) for r in unlocked))
+                    if min_st >= eff_ws and max_et <= eff_we:
+                        break
+                    eff_ws = min(eff_ws, min_st)
+                    eff_we = max(eff_we, max_et)
+
+                ov_all = self.store.analysis_overlapping(eff_ws, eff_we)
+                before_unlocked = [dict(r) for r in ov_all if not self._is_locked_row(r)]
+                overlapping_prot = [dict(r) for r in ov_all if self._is_locked_row(r)]
                 prot_ranges = [(int(r["start_ts"]), int(r["end_ts"])) for r in overlapping_prot]
-                before_unknown = _unknown_minutes(before)
+                before_unknown = _unknown_minutes(before_unlocked)
                 self.store.kv_set(key, tries + 1)
-                ok = False
+
+                # 先在内存中逐片计算新结果，不提前删库；异常或无改善时旧数据丝毫不动
+                new_rows: list[dict] = []
+                had_any = False
                 try:
-                    # 仅删除非受保护行（用 COALESCE 防 NULL 跳过删除产生重叠双行）
-                    self.store._exec(
-                        "DELETE FROM analysis WHERE start_ts >= ? AND start_ts < ?"
-                        " AND COALESCE(source, '') NOT IN ('user_rules', 'manual', 'sensitive')"
-                        " AND COALESCE(activity, '') NOT LIKE '敏感窗口%'"
-                        " AND COALESCE(activity, '') <> '（个人习惯）'",
-                        (ws, eff_we),
-                    )
-                    sub_ws = ws
+                    sub_ws = eff_ws
                     while sub_ws < eff_we:
                         sub_we = min(eff_we, sub_ws + self.batch_sec)
-                        if self.process_window(sub_ws, sub_we, protected_ranges=prot_ranges):
-                            ok = True
+                        segs = self.compute_window_segments(
+                            sub_ws, sub_we, protected_ranges=prot_ranges, allow_vlm=True
+                        )
+                        if segs is not None:
+                            had_any = True
+                            now_ts = int(time.time())
+                            for s in segs:
+                                new_rows.append({
+                                    "batch_id": f"{sub_ws}-{sub_we}",
+                                    "date": day_of(int(s["start_ts"])),
+                                    "start_ts": int(s["start_ts"]),
+                                    "end_ts": int(s["end_ts"]),
+                                    "activity": s.get("activity", ""),
+                                    "category": s["category"],
+                                    "on_task": s.get("on_task"),
+                                    "confidence": float(s.get("confidence", 0) or 0),
+                                    "evidence": s.get("evidence", ""),
+                                    "source": s.get("source", "rules"),
+                                    "created_ts": now_ts,
+                                })
                         sub_ws = sub_we
                 except Exception:
-                    log.debug("补洞重跑异常，已安全回滚非受保护行：%s-%s", ws, eff_we, exc_info=True)
-                    ok = False
-                if not ok:
-                    if before:
-                        self.store.restore_analysis_preserving_locked(ws, eff_we, before)
+                    log.debug("补洞重跑异常，保持原非受保护行不变：%s-%s", eff_ws, eff_we, exc_info=True)
                     continue
-                after = self.store.analysis_window(ws, eff_we)
-                after_unknown = _unknown_minutes(after)
-                if before and after_unknown >= before_unknown:
-                    self.store.restore_analysis_preserving_locked(ws, eff_we, before)
+
+                if not had_any:
+                    continue
+                after_unlocked = [r for r in new_rows if not self._is_locked_row(r)]
+                after_unknown = _unknown_minutes(after_unlocked)
+                if before_unlocked and after_unknown >= before_unknown:
                     log.info("补洞没变好（unknown %.0f→%.0f 分钟），保留原结果",
                              before_unknown, after_unknown)
                     continue
+
+                # 确认改善后，单事务原子替换 [eff_ws, eff_we) 内重叠的非锁定行
+                self.store.restore_analysis_preserving_locked(eff_ws, eff_we, new_rows)
                 covered_until = max(covered_until, eff_we)
                 done += 1
 

@@ -30,6 +30,7 @@ env/
 CONTRIBUTING.md
 HANDOFF.md
 PROMPT.md
+docs/decisions-*.md
 
 # ============================================================
 # 本机脚本（路径写死在某台机器上，不适合共享）

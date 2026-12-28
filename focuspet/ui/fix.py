@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (QAbstractItemDelegate, QCheckBox, QComboBox, QDialog,
                                QHBoxLayout, QHeaderView, QLabel, QMessageBox, QPushButton,
                                QTableWidget, QTableWidgetItem, QTabWidget,
@@ -98,10 +99,7 @@ class FixDialog(QDialog):
         fix_lay.setContentsMargins(14, 14, 14, 14)
         fix_lay.setSpacing(10)
 
-        tip = QLabel(
-            "默认只列所选日期「未识别」与拿不准的时间段，勾选「显示全部时间段」可查看全天。"
-            "双击「关键词」可编辑；记住的规则仅存本机，无进程或敏感段不可设规则。"
-        )
+        tip = QLabel("默认列出「未识别」与低置信度时段，双击「关键词」可改；记住的规则只存本机。")
         tip.setObjectName("hint")
         tip.setWordWrap(True)
         fix_lay.addWidget(tip)
@@ -176,10 +174,7 @@ class FixDialog(QDialog):
         rules_lay.setContentsMargins(14, 14, 14, 14)
         rules_lay.setSpacing(10)
 
-        rtip = QLabel(
-            "管理本机私有习惯规则：仅影响本机判断，更新软件不会被覆盖，绝不上传云端。"
-            "双击「匹配关键词」可直接编辑，留空匹配整款软件。"
-        )
+        rtip = QLabel("本机个人规则不会上传云端，也不会被软件更新覆盖；双击「匹配关键词」可改，留空匹配整款软件。")
         rtip.setObjectName("hint")
         rtip.setWordWrap(True)
         rules_lay.addWidget(rtip)
@@ -310,6 +305,9 @@ class FixDialog(QDialog):
         ]
         self._blocks = rows[:80]
         self._block_defaults = []
+        # 刷新前必须先清空旧行与旧 cellWidget，避免 Qt 复用行时旧下拉框/复选框残留悬浮在左上角遮挡第 0 行
+        self.table.clearContents()
+        self.table.setRowCount(0)
         self.table.setRowCount(len(self._blocks))
         rs = self._ruleset()
         for i, b in enumerate(self._blocks):
@@ -349,7 +347,11 @@ class FixDialog(QDialog):
             # 仅浏览器或 volatile 多用途软件预填标题关键词；独立软件默认留空匹配整款软件
             default_kw = _rule_keyword(title) if (proc and not is_sens and rs.is_multi_purpose(proc)) else ""
             self._block_defaults.append(default_kw)
-            kw_item = _readonly_item("") if (is_sens or not proc) else QTableWidgetItem(default_kw)
+            if is_sens or not proc:
+                kw_item = _readonly_item("敏感窗口，不可设规则" if is_sens else "无进程记录，不可设规则")
+                kw_item.setForeground(QBrush(QColor("#8C96A0")))
+            else:
+                kw_item = QTableWidgetItem(default_kw)
             kw_item.setToolTip(
                 "敏感窗口不可设置规则" if is_sens else (
                     "该时段无进程记录，无法保存规则" if not proc else "双击可编辑；留空表示匹配整款软件"
@@ -530,6 +532,8 @@ class FixDialog(QDialog):
     def _load_user_rules(self) -> None:
         rs = self._ruleset()
         self._rules_rows = rs.list_user_rules()
+        self.rules_table.clearContents()
+        self.rules_table.setRowCount(0)
         self.rules_table.setRowCount(len(self._rules_rows))
         for i, r in enumerate(self._rules_rows):
             proc_name = r.get("proc") or ""

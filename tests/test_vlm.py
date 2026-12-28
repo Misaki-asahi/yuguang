@@ -488,6 +488,42 @@ class TestVLM(unittest.TestCase):
             self.assertIsNone(err_fqdn)
             self.assertNotIn("authorization", fqdn_headers)
 
+            # 7) R8：非回环远端模型地址强制 https://；配置嵌套类型错误兜底恢复默认；重试按次受预算回调控制
+            plain_http = copy.deepcopy(config.DEFAULTS)
+            plain_http["privacy"]["mode"] = "masked"
+            plain_http["analyze"]["mode"] = "cloud"
+            plain_http["analyze"]["endpoint"] = "http://api.example.com/v1"
+            plain_http["analyze"]["model"] = "vl"
+            with patch.dict(os.environ, {"FOCUSPET_KEY": "sk-test-key"}):
+                self.assertFalse(vlm.enabled(plain_http))
+                txt_h, err_h = vlm._post(plain_http, {"messages": []})
+            self.assertIsNone(txt_h)
+            self.assertIn("https://", err_h or "")
+
+            bad_nested = t / "bad_nested.yaml"
+            bad_nested.write_text(
+                "privacy:\n  mode: local\n  strip_crop: 1\n  sensitive_keywords: 密码\ncapture:\n  screens: bad\n",
+                encoding="utf-8",
+            )
+            with patch.object(config, "ensure_dirs"):
+                loaded_bn = config.load(bad_nested)
+            self.assertEqual(loaded_bn["privacy"]["strip_crop"], config.DEFAULTS["privacy"]["strip_crop"])
+            self.assertIsInstance(loaded_bn["privacy"]["sensitive_keywords"], list)
+            self.assertEqual(loaded_bn["capture"]["screens"], [1])
+
+            attempts_seen = []
+            retry_cfg = copy.deepcopy(config.DEFAULTS)
+            retry_cfg["analyze"]["retry"] = 3
+            with patch.object(vlm, "_post", return_value=(None, "timeout")), patch("time.sleep"):
+                out_r, err_r = vlm.analyze(
+                    retry_cfg,
+                    {"start_ts": _ts(9, 0), "end_ts": _ts(9, 15), "timeline": [], "frames": []},
+                    on_attempt=lambda idx: (attempts_seen.append(idx) or len(attempts_seen) <= 2),
+                )
+            self.assertIsNone(out_r)
+            self.assertEqual(attempts_seen, [0, 1, 2])
+            self.assertIn("预算", err_r or "")
+
 
 if __name__ == "__main__":
     unittest.main()

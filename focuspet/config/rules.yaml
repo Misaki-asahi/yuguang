@@ -247,9 +247,33 @@ rules:
     then: {category: life, weight: 0.8, activity: 在逛购物网站}
 
   - id: finance_site
-    note: 支付与银行
-    when: {proc: [chrome.exe, msedge.exe, firefox.exe], title_contains: [支付宝, 网上银行, 招商银行, 微信支付]}
-    then: {category: life, weight: 0.85, activity: 在处理账务}
+    note: 支付与网银窗口一律按敏感窗口脱敏，不截图也不记录标题
+    when:
+      title_contains:
+        - 支付宝
+        - 微信支付
+        - 网上银行
+        - 网银
+        - 个人网银
+        - 企业网银
+        - 手机银行
+        - 工商银行
+        - 建设银行
+        - 农业银行
+        - 中国银行
+        - 招商银行
+        - 交通银行
+        - 邮储银行
+        - 平安银行
+        - 中信银行
+        - 兴业银行
+        - 光大银行
+        - 浦发银行
+        - 民生银行
+        - 银联
+        - PayPal
+        - Alipay
+    then: {category: unknown, weight: 1.0, sensitive: true, activity: 敏感窗口}
 
   - id: music_app
     note: 音乐常驻后台，单独占用时算生活

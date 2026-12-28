@@ -90,22 +90,16 @@ class ControlPanel(QWidget):
         root.setContentsMargins(18, 16, 18, 16)
         root.setSpacing(12)
 
-        # ---- 顶栏：品牌名 + 运行状态签
+        # ---- 顶栏：品牌名 + 极简运行状态
         head = QHBoxLayout()
-        title_col = QVBoxLayout()
-        title_col.setSpacing(2)
         title = QLabel("余光")
         title.setObjectName("title")
-        sub = QLabel("本地记录，不上传")
-        sub.setObjectName("subtitle")
-        title_col.addWidget(title)
-        title_col.addWidget(sub)
 
         self._badge = QFrame()
         self._badge.setObjectName("statusBadge")
         self._badge.setProperty("status", "running")
         b_lay = QHBoxLayout(self._badge)
-        b_lay.setContentsMargins(10, 4, 11, 4)
+        b_lay.setContentsMargins(2, 2, 2, 2)
         b_lay.setSpacing(6)
         self._state_dot = QFrame()
         self._state_dot.setObjectName("statusDot")
@@ -116,7 +110,7 @@ class ControlPanel(QWidget):
         b_lay.addWidget(self._state_dot, 0, Qt.AlignVCenter)
         b_lay.addWidget(self.lbl_state, 0, Qt.AlignVCenter)
 
-        head.addLayout(title_col)
+        head.addWidget(title)
         head.addStretch()
         head.addWidget(self._badge, 0, Qt.AlignVCenter)
         root.addLayout(head)
@@ -209,11 +203,8 @@ class ControlPanel(QWidget):
         meta_col.addWidget(self.lbl_live)
         root.addLayout(meta_col)
 
-        # ---- 区域 3：账单与工具
+        # ---- 区域 3：账单与常用入口（平铺按钮，不套冗余分组眉标）
         tool_box, tool_lay = self._surface()
-        tool_title = QLabel("账单与工具")
-        tool_title.setObjectName("sectionTitle")
-        tool_lay.addWidget(tool_title)
 
         row1 = QHBoxLayout()
         row1.setSpacing(8)
@@ -241,15 +232,18 @@ class ControlPanel(QWidget):
         tool_lay.addLayout(row2)
         root.addWidget(tool_box)
 
-        # ---- 区域 4：桌面行为与常规设置
-        pref_box, pref_lay = self._surface()
+        # ---- 区域 4：底栏常规设置与退出（单分割线分组，不再套卡片与红框横幅）
+        hdiv = QFrame()
+        hdiv.setObjectName("hdiv")
+        root.addWidget(hdiv)
+
         row_pet = QHBoxLayout()
         row_pet.setSpacing(10)
         lbl_pet = QLabel("桌宠显示")
-        lbl_pet.setStyleSheet("background:transparent;")
+        lbl_pet.setObjectName("hint")
         row_pet.addWidget(lbl_pet)
         self.pet_mode = QComboBox()
-        self.pet_mode.setMaximumWidth(180)
+        self.pet_mode.setMaximumWidth(160)
         self.pet_mode.addItem("始终置顶", "top")
         self.pet_mode.addItem("只在桌面显示", "desktop")
         self.pet_mode.addItem("不显示", "hidden")
@@ -258,18 +252,9 @@ class ControlPanel(QWidget):
         self.pet_mode.currentIndexChanged.connect(self._change_pet_mode)
         row_pet.addWidget(self.pet_mode)
         row_pet.addStretch()
-        pref_lay.addLayout(row_pet)
-
-        row3 = QHBoxLayout()
-        row3.setSpacing(10)
-        self.chk_autostart = QCheckBox("开机自启")
-        self.chk_autostart.setChecked(autostart.is_installed())
-        self.chk_autostart.clicked.connect(self._toggle_autostart)
-        row3.addWidget(self.chk_autostart)
-        row3.addStretch()
         lbl_rt = QLabel("日报时间")
-        lbl_rt.setStyleSheet("background:transparent;")
-        row3.addWidget(lbl_rt)
+        lbl_rt.setObjectName("hint")
+        row_pet.addWidget(lbl_rt)
         self.time_edit = QTimeEdit()
         self.time_edit.setDisplayFormat("HH:mm")
         self.time_edit.setFixedWidth(84)
@@ -278,14 +263,21 @@ class ControlPanel(QWidget):
         self.time_edit.setTime(QTime(hh, mm))
         self.time_edit.blockSignals(False)
         self.time_edit.timeChanged.connect(self._save_report_time)
-        row3.addWidget(self.time_edit)
-        pref_lay.addLayout(row3)
-        root.addWidget(pref_box)
+        row_pet.addWidget(self.time_edit)
+        root.addLayout(row_pet)
 
+        row3 = QHBoxLayout()
+        row3.setSpacing(10)
+        self.chk_autostart = QCheckBox("开机自启")
+        self.chk_autostart.setChecked(autostart.is_installed())
+        self.chk_autostart.clicked.connect(self._toggle_autostart)
+        row3.addWidget(self.chk_autostart)
+        row3.addStretch()
         quit_btn = QPushButton("退出余光")
-        quit_btn.setObjectName("danger")
+        quit_btn.setObjectName("quietDanger")
         quit_btn.clicked.connect(self._quit)
-        root.addWidget(quit_btn)
+        row3.addWidget(quit_btn)
+        root.addLayout(row3)
 
     # ---------------------------------------------------------------- 数据
     def refresh(self) -> None:

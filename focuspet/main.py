@@ -109,7 +109,9 @@ class App:
 
         shot_path = None
         dhash = None
-        if not sensitive and priv.get("mode") != "meta_only":
+        # 无法读到进程名且标题为空时（例如提权密码管理器/网银受 UIPI 限制），按 fail-closed 跳过截图
+        identifiable = bool((win.proc or "").strip() or (win.title or "").strip())
+        if not sensitive and identifiable and priv.get("mode") != "meta_only":
             due = (now - self._last_shot) >= float(cap.get("shot_interval_sec", 600))
             changed = (cap.get("shot_on_window_change", True)
                        and self._last_win is not None and key != self._last_win)
@@ -367,6 +369,13 @@ class App:
         if pet is not None and hasattr(pet, "set_wander"):
             pet.set_wander(bool(self.cfg["ui"].get("pet_wander", False)))
 
+    def rotate_label_token(self) -> str:
+        """立即轮换本机日报回写令牌并作废所有旧日报 HTML 中的旧令牌。"""
+        from .label_server import rotate_label_token as _rotate_tok
+        if self.label_server is not None and hasattr(self.label_server, "rotate_token"):
+            return self.label_server.rotate_token()
+        return _rotate_tok(self.store)
+
     def resolve_exempt_target(self, now: int | None = None) -> tuple[str, str, str] | None:
         """解析「我在做正事（今日免打扰）」的目标 (proc, keyword, label)。
 
@@ -597,49 +606,60 @@ def _cmd_reclassify(cfg, store, day: str) -> int:
 
     sched = Scheduler(cfg, store)
     limit = min(end, int(time.time())) if day == day_of(time.time()) else end
-    # 完整备份当天全部 analysis 行；保护集合涵盖 manual / user_rules / sensitive
+    # 先在内存中完整计算当天全部分片，不提前删库；异常或 Ctrl+C 中断时原数据丝毫不动
     existing = [dict(r) for r in store.analyses(day)]
-    protected = [r for r in existing if (r["source"] or "") in aggregate.LOCKED_SOURCES]
-    prot_ranges = [(int(r["start_ts"]), int(r["end_ts"])) for r in protected]
-
-    batches = 0
-    try:
-        store._exec(
-            "DELETE FROM analysis WHERE date = ?"
-            " AND COALESCE(source, '') NOT IN ('user_rules', 'manual', 'sensitive')"
-            " AND COALESCE(activity, '') NOT LIKE '敏感窗口%'"
-            " AND COALESCE(activity, '') <> '（个人习惯）'",
-            (day,),
-        )
-        ws = start
-        while ws < limit:
-            we = min(limit, ws + sched.batch_sec)
-            # --reclassify 明确按本地规则重跑（不发云端模型），且保护原有与新生成的受保护行
-            if sched.process_window(ws, we, protected_ranges=prot_ranges, allow_vlm=False):
-                batches += 1
-            ws = we
-    except Exception:
-        # 任何批次异常立即整日恢复备份，杜绝后半天非受保护行丢失
-        store.restore_analysis(start, end, existing)
-        raise
-
-    # 合并当天当前全部受保护行（含原有 protected 与本次重跑新生成的 user_rules / sensitive 行）
-    after_rows = [dict(r) for r in store.analyses(day)]
-    all_protected = [
-        r for r in after_rows
+    protected = [
+        r for r in existing
         if (r["source"] or "") in aggregate.LOCKED_SOURCES
         or "敏感窗口" in str(r["activity"] or "")
         or str(r["activity"] or "") == "（个人习惯）"
     ]
-    if all_protected:
-        fresh = [
-            r for r in after_rows
-            if (r["source"] or "") not in aggregate.LOCKED_SOURCES
-            and "敏感窗口" not in str(r["activity"] or "")
-            and str(r["activity"] or "") != "（个人习惯）"
-        ]
-        merged_rows = Scheduler._overlay_protected(fresh, all_protected)
+    prot_ranges = [(int(r["start_ts"]), int(r["end_ts"])) for r in protected]
+
+    batches = 0
+    fresh_rows: list[dict] = []
+    new_protected: list[dict] = []
+    now_ts = int(time.time())
+    ws = start
+    while ws < limit:
+        we = min(limit, ws + sched.batch_sec)
+        # --reclassify 明确按本地规则重跑（不发云端模型），且保护原有与新生成的受保护行；commit=False 不提前改库
+        segs = sched.process_window(
+            ws, we, protected_ranges=prot_ranges, allow_vlm=False, commit=False
+        )
+        if segs is not None:
+            batches += 1
+            for s in segs:
+                row_d = {
+                    "batch_id": f"{ws}-{we}",
+                    "date": day_of(int(s["start_ts"])),
+                    "start_ts": int(s["start_ts"]),
+                    "end_ts": int(s["end_ts"]),
+                    "activity": s.get("activity", ""),
+                    "category": s["category"],
+                    "on_task": s.get("on_task"),
+                    "confidence": float(s.get("confidence", 0) or 0),
+                    "evidence": s.get("evidence", ""),
+                    "source": s.get("source", "rules"),
+                    "created_ts": now_ts,
+                }
+                if (
+                    row_d["source"] in aggregate.LOCKED_SOURCES
+                    or "敏感窗口" in str(row_d["activity"])
+                    or str(row_d["activity"]) == "（个人习惯）"
+                ):
+                    new_protected.append(row_d)
+                else:
+                    fresh_rows.append(row_d)
+        ws = we
+
+    all_protected = list(protected) + list(new_protected)
+    merged_rows = Scheduler._overlay_protected(fresh_rows, all_protected) if all_protected else fresh_rows
+    try:
         store.restore_analysis(start, end, merged_rows)
+    except BaseException:
+        store.restore_analysis(start, end, existing)
+        raise
 
     blocks = sched.rebuild(day)
     kept_msg = f"（已保留 {len(all_protected)} 条人工纠错/个人规则/敏感段）" if all_protected else ""
@@ -691,6 +711,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="重新渲染库里所有日期的每日账单 HTML（接入本地标注控件）")
     p.add_argument("--label-server", action="store_true",
                    help="前台启动本地每日账单标注 HTTP 服务（默认 127.0.0.1:18923）")
+    p.add_argument("--rotate-token", action="store_true",
+                   help="轮换本机日报回写令牌，立即作废所有历史日报页面中的旧令牌")
     p.add_argument("--weekly", action="store_true", help="生成本周周报并打开")
     p.add_argument("--monthly", action="store_true", help="生成本月月报并打开")
     p.add_argument("--no-open", action="store_true",
@@ -836,8 +858,26 @@ def main(argv: list[str] | None = None) -> int:
         from .analyze import golden
         store = Store()
         try:
+            _check_no_running_daemon(store, "--import-golden")
             res = golden.import_labels(store, RuleSet(), args.import_golden)
             print(f"导入完成：新增/更新 {res['imported']} 条，当前总计已标 {res['total_labeled']} 条")
+        except RuntimeError as exc:
+            print(str(exc))
+            return 1
+        finally:
+            store.close()
+        return 0
+
+    if args.rotate_token:
+        from .label_server import rotate_label_token
+        store = Store()
+        try:
+            _check_no_running_daemon(store, "--rotate-token（若常驻进程正在运行，请在「偏好设置 → 数据与缓存」点击作废令牌即时生效）")
+            rotate_label_token(store)
+            print("已轮换本机日报回写令牌：所有历史日报 HTML 中的旧令牌已作废，重新生成日报即可恢复本机回写。")
+        except RuntimeError as exc:
+            print(str(exc))
+            return 1
         finally:
             store.close()
         return 0

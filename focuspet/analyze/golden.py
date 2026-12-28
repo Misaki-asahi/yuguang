@@ -894,6 +894,8 @@ def day_labels(day: str, golden_path: Path | str | None = None) -> dict[str, dic
             "shot_ref": (it.get("shot_ref") or "").strip(),
             "orig_category": str(it.get("orig_category") or it.get("current_category") or "").strip(),
             "orig_activity": str(it.get("orig_activity") or it.get("current_activity") or "").strip(),
+            "orig_source": str(it.get("orig_source") or "").strip(),
+            "orig_on_task": it.get("orig_on_task"),
         }
     return out
 
@@ -916,6 +918,7 @@ def _build_item_from_store(
 
     is_prot = False
     src_val = ""
+    orig_src_val = "rules"
     if store is not None:
         with store._lock:
             samples = list(
@@ -942,6 +945,9 @@ def _build_item_from_store(
                 src_val, is_prot = "manual", True
             elif "user_rules" in an_srcs:
                 src_val, is_prot = "user_rules", True
+                orig_src_val = "user_rules"
+            elif "vlm" in an_srcs:
+                orig_src_val = "vlm"
         win_counter: Counter[tuple[str, str, str]] = Counter()
         for r in samples:
             proc = (r["proc"] or "").strip()
@@ -994,6 +1000,8 @@ def _build_item_from_store(
     else:
         orig_cat_val = cur_cat or str(meta.get("orig_category") or "")
         orig_act_val = cur_act or str(meta.get("orig_activity") or "")
+    raw_ot = block_row["on_task"] if block_row is not None else None
+    orig_ot_val = None if raw_ot is None else bool(raw_ot)
 
     return {
         "date": date,
@@ -1013,6 +1021,8 @@ def _build_item_from_store(
         "is_volatile": bool(dom_proc and ruleset.is_volatile(dom_proc)),
         "is_protected": is_prot,
         "source": src_val,
+        "orig_source": orig_src_val,
+        "orig_on_task": orig_ot_val,
         "current_category": cur_cat,
         "current_activity": cur_act,
         "orig_category": orig_cat_val,
@@ -1352,8 +1362,11 @@ def import_labels(
         date = str(e.get("date") or "").strip()
         if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
             continue
-        st = int(e.get("start_ts") or 0)
-        et = int(e.get("end_ts") or 0)
+        try:
+            st = int(e.get("start_ts") or 0)
+            et = int(e.get("end_ts") or 0)
+        except (ValueError, TypeError):
+            continue
         try:
             d_start, d_end = day_bounds(date)
         except Exception:
@@ -1394,9 +1407,10 @@ def import_labels(
             if proc and title != "<sensitive>" and not ruleset.classify_default_only(proc, title).sensitive:
                 raw_kw = e.get("rule_keyword")
                 kw = _extract_keyword(title) if raw_kw is None else str(raw_kw).strip()
-                # 导入离线 JSON 时同样拦截多用途浏览器空关键词全局规则，避免误覆整款浏览器
-                if ruleset.is_multi_purpose(proc) and not kw:
-                    continue
+                # 导入离线 JSON 时同样拦截多用途浏览器空关键词或非标题真实子串的宽泛全局规则
+                if ruleset.is_multi_purpose(proc):
+                    if not kw or len(kw) < 2 or (title and kw.lower() not in title.lower()):
+                        continue
                 if ruleset.upsert_user_rule(
                     proc, exp_cat, keyword=kw, exempt=bool(e.get("rule_exempt", False))
                 ):

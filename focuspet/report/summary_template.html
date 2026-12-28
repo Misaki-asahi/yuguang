@@ -11,7 +11,7 @@
     --ink:#171B21; --sub:#434C59; --muted:#596370;
     --line:#DFE3DE; --line-strong:#C2C9C1;
     --navy:#1B4965; --amber:#9A3F08;
-    --bar-focus:#1B4965; --bar-cons:#C86416;
+    --bar-focus:#1B4965; --bar-cons:#C86416; --bar-other:#8DA7A0;
     --fs-1:12px; --fs-2:14px; --fs-3:18px; --fs-4:26px;
   }
   *{box-sizing:border-box}
@@ -82,16 +82,16 @@
     padding:20px 22px;
   }
 
-  /* ---------- 柱状图（顶部净空峰值标尺 + 50% 极淡参考线，整柱顶圆角扣合） ---------- */
+  /* ---------- 柱状图（拍平无内嵌灰盒，顶部净空峰值标尺 + 50% 极淡参考线） ---------- */
   .chart-wrap{
-    position:relative; padding:34px 12px 10px; background:#FAFBF9; border-radius:6px;
+    position:relative; padding:28px 4px 4px;
   }
   .chart-peak-lbl{
-    position:absolute; right:12px; top:8px; z-index:2;
+    position:absolute; right:4px; top:2px; z-index:2;
     font-size:var(--fs-1); color:var(--muted); font-variant-numeric:tabular-nums;
   }
   .chart-guides{
-    position:absolute; left:12px; right:12px; top:34px; height:176px;
+    position:absolute; left:4px; right:4px; top:28px; height:176px;
     pointer-events:none;
   }
   .chart-guide{
@@ -117,7 +117,8 @@
   .col:hover .seg{opacity:.85}
   .seg.focus{background:var(--bar-focus)}
   .seg.cons{background:var(--bar-cons)}
-  .seg.empty-stub{height:3px; background:#E2E6E0}
+  .seg.other-stub{height:4px; background:var(--bar-other)}
+  .seg.empty-stub{height:2px; background:#E5E8E3}
   .lbl{
     font-size:var(--fs-1); color:var(--muted); padding:7px 0 4px;
     font-variant-numeric:tabular-nums; line-height:1.2; white-space:nowrap;
@@ -160,6 +161,7 @@
   tbody tr:hover{background:#FAFBF9}
   tbody tr:last-child td{border-bottom:none}
   td:first-child{color:var(--ink); font-weight:600}
+  td .wd{color:var(--muted); font-weight:400; margin-left:4px; font-size:var(--fs-1)}
   a.day-link{color:var(--navy); border-bottom:1px solid #B7CAD7; text-decoration:none}
   a.day-link:hover{color:var(--amber); border-bottom-color:var(--amber); text-decoration:none}
 
@@ -199,10 +201,13 @@
     .page{padding:22px 16px 48px}
     .head{flex-direction:column; align-items:flex-start}
     .head h1{word-break:break-word}
+    .ledger-box{padding:16px 14px}
     .cat{grid-template-columns:92px minmax(0,1fr) 82px; gap:10px}
     .chart{gap:2px}
-    table{table-layout:auto}
+    table{table-layout:auto; font-size:var(--fs-1)}
+    th,td{padding:8px 4px}
     th:first-child,td:first-child,th:not(:first-child),td:not(:first-child){width:auto}
+    td .wd{margin-left:2px}
   }
 </style>
 </head>
@@ -212,7 +217,7 @@
   <header class="head">
     <div>
       <h1>$range</h1>
-      <p class="head-meta">余光 · $period汇总 · 数据来自每日时间块，清理明细不影响历史</p>
+      <p class="head-meta">$period汇总</p>
     </div>
     <nav class="nav-links" aria-label="周期导航">$nav_links</nav>
   </header>
@@ -240,7 +245,8 @@
       <div class="chart-legend">
         <span><i class="sw" style="background:var(--bar-focus)"></i>专注</span>
         <span><i class="sw" style="background:var(--bar-cons)"></i>消耗</span>
-        <span class="note">按$period最高一天等比缩放，仅展示专注与消耗（中线为峰值一半）</span>
+        $other_legend
+        <span class="note">虚线为峰值与半峰</span>
       </div>
     </div>
   </section>

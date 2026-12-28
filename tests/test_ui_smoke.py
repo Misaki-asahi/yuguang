@@ -121,9 +121,13 @@ class TestUISmoke(unittest.TestCase):
                     self.assertEqual(dlg.rules_table.rowCount(), 0)
                     dlg.close()
 
-                    # SettingsDialog：立即清理不提前污染内存 cfg，点击保存后才写入并触发热更新
+                    # SettingsDialog：立即清理不提前污染内存 cfg，关闭弹窗后改走托盘通知；支持轮换旧日报令牌
                     reloaded = []
+                    notified = []
+                    rotated = []
                     fake_app.apply_runtime_settings = lambda: reloaded.append(True)
+                    fake_app.notify = lambda title, text: notified.append((title, text))
+                    fake_app.rotate_label_token = lambda: rotated.append(True)
                     sdlg = SettingsDialog(cfg, app=fake_app)
                     widgets.append(sdlg)
                     sdlg.show()
@@ -146,6 +150,22 @@ class TestUISmoke(unittest.TestCase):
                         qt_app.processEvents()
                         self.assertTrue(m_clean_info.called)
                     self.assertEqual(cfg["retention"]["shots_days"], 7)  # 尚未点保存，内存 cfg 保持原值
+
+                    # 弹窗隐藏状态下清理完成应转走托盘通知，且轮换令牌按钮可正常调用
+                    sdlg.hide()
+                    sdlg._on_clean_done(
+                        {"shot_days_removed": 1, "log_files_removed": 0, "samples_removed": 5, "freed_bytes": 2048, "kept_days": 7},
+                        "",
+                    )
+                    self.assertEqual(len(notified), 1)
+                    self.assertIn("数据清理完成", notified[0][0])
+                    with (
+                        patch("PySide6.QtWidgets.QMessageBox.question", return_value=0x00004000),
+                        patch("PySide6.QtWidgets.QMessageBox.information"),
+                    ):
+                        sdlg._rotate_token()
+                    self.assertEqual(rotated, [True])
+                    sdlg.show()
 
                     sdlg.shot_fullscreen.setChecked(True)
                     sdlg.rest_minutes.setValue(15)
@@ -190,13 +210,14 @@ class TestUISmoke(unittest.TestCase):
                     sdlg.close()
 
                     # FixDialog 单独勾选「免提醒」会自动联动勾选「记住规则」，且有未保存改动时关闭弹窗会拦截确认
-                    # 第 2 行无进程采样时，记住规则与免提醒复选框应禁用
+                    # 第 2 行无进程采样时，记住规则与免提醒复选框应禁用，且关键词列显示行内提示
                     dlg_ex = FixDialog(fake_app)
                     widgets.append(dlg_ex)
                     dlg_ex.chk_show_all.setChecked(True)
                     qt_app.processEvents()
                     self.assertFalse(dlg_ex.table.cellWidget(1, 6)._chk.isEnabled())
                     self.assertFalse(dlg_ex.table.cellWidget(1, 7)._chk.isEnabled())
+                    self.assertIn("无进程记录", dlg_ex.table.item(1, 5).text())
                     dlg_ex.table.cellWidget(0, 7)._chk.setChecked(True)
                     qt_app.processEvents()
                     self.assertTrue(dlg_ex.table.cellWidget(0, 6)._chk.isChecked())

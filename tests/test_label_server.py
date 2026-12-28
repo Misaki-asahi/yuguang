@@ -874,6 +874,169 @@ rules:
                     # 日报前端校准脚本含 fetchApi 状态码保留与 400 降级分支（告别 fetchJson 抛错死代码）
                     self.assertIn("function fetchApi(", h0)
                     self.assertIn("resp.status !== 400", h0)
+                    self.assertIn("markShotBroken", h0)
+
+                    # R8 回归 1：仅有采样、尚无 block 时调用 render_day 不再因缺少 vlm 导入抛 NameError
+                    empty_day = "2026-11-22"
+                    est_s = int(datetime(2026, 11, 22, 9, 0).timestamp())
+                    store.bulk_insert_samples([(est_s, "Code.exe", "init.py", None, None, 0, 0, 1)])
+                    p_init = render.render_day(cfg, store, empty_day, open_browser=False, ruleset=rs)
+                    self.assertIn("刚开始记录", p_init.read_text(encoding="utf-8"))
+
+                    # R8 回归 2：日级令牌对多用途浏览器提交 1 字符或与真实标题无关关键词必须拒绝写规则
+                    bad_kw_1 = json.dumps({
+                        "date": day, "start_ts": st_u, "end_ts": et_u,
+                        "expected_category": "entertainment", "remember_rule": True,
+                        "rule_keyword": "e", "rule_exempt": True,
+                    }).encode("utf-8")
+                    with urllib.request.urlopen(urllib.request.Request(
+                        f"http://127.0.0.1:{srv.port}/api/golden",
+                        data=bad_kw_1, method="POST",
+                        headers={"Content-Type": "application/json", "X-FocusPet-Token": day_tok},
+                    ), timeout=3) as r_bk1:
+                        self.assertFalse(json.loads(r_bk1.read().decode("utf-8")).get("rule_saved"))
+
+                    bad_kw_unmatched = json.dumps({
+                        "date": day, "start_ts": st_u, "end_ts": et_u,
+                        "expected_category": "entertainment", "remember_rule": True,
+                        "rule_keyword": "完全不在标题里",
+                    }).encode("utf-8")
+                    with urllib.request.urlopen(urllib.request.Request(
+                        f"http://127.0.0.1:{srv.port}/api/golden",
+                        data=bad_kw_unmatched, method="POST",
+                        headers={"Content-Type": "application/json", "X-FocusPet-Token": day_tok},
+                    ), timeout=3) as r_bk2:
+                        self.assertFalse(json.loads(r_bk2.read().decode("utf-8")).get("rule_saved"))
+
+                    # R8 回归 3：无变更点击不误把规则块锁成 manual；撤销原 user_rules 块保留 user_rules 来源；
+                    #           点回「不标」（revert_on_task=True）真还原 DB on_task 与来源
+                    st_ur, et_ur = _ts(18, 0), _ts(18, 20)
+                    store.insert_analysis("ur1", [{
+                        "start_ts": st_ur, "end_ts": et_ur, "category": "learning",
+                        "activity": "（个人习惯）", "on_task": 1, "confidence": 1.0,
+                        "evidence": "个人规则", "source": "user_rules",
+                    }])
+                    store.replace_blocks(day, [
+                        dict(b) for b in store.blocks(day)
+                    ] + [{
+                        "start_ts": st_ur, "end_ts": et_ur, "category": "learning",
+                        "activity": "（个人习惯）", "on_task": 1, "confidence": 1.0,
+                    }])
+                    noop_body = json.dumps({
+                        "date": day, "start_ts": st_ur, "end_ts": et_ur,
+                        "expected_category": "learning", "apply_to_db": True,
+                    }).encode("utf-8")
+                    with urllib.request.urlopen(urllib.request.Request(
+                        f"http://127.0.0.1:{srv.port}/api/golden",
+                        data=noop_body, method="POST",
+                        headers={"Content-Type": "application/json", "X-FocusPet-Token": day_tok},
+                    ), timeout=3) as r_np:
+                        self.assertFalse(json.loads(r_np.read().decode("utf-8")).get("db_updated"))
+                    self.assertEqual(store.analysis_overlapping(st_ur, et_ur)[0]["source"], "user_rules")
+
+                    # 显式改分类后撤销，原 user_rules 来源必须完整保留而非退成 rules
+                    chg_ur = json.dumps({
+                        "date": day, "start_ts": st_ur, "end_ts": et_ur,
+                        "expected_category": "deep_work", "apply_to_db": True,
+                    }).encode("utf-8")
+                    with urllib.request.urlopen(urllib.request.Request(
+                        f"http://127.0.0.1:{srv.port}/api/golden",
+                        data=chg_ur, method="POST",
+                        headers={"Content-Type": "application/json", "X-FocusPet-Token": day_tok},
+                    ), timeout=3) as r_cu:
+                        self.assertTrue(json.loads(r_cu.read().decode("utf-8")).get("db_updated"))
+                    self.assertEqual(store.analysis_overlapping(st_ur, et_ur)[0]["source"], "manual")
+
+                    rev_ur = json.dumps({
+                        "date": day, "start_ts": st_ur, "end_ts": et_ur,
+                        "expected_category": "", "revert_to_orig": True,
+                    }).encode("utf-8")
+                    with urllib.request.urlopen(urllib.request.Request(
+                        f"http://127.0.0.1:{srv.port}/api/golden",
+                        data=rev_ur, method="POST",
+                        headers={"Content-Type": "application/json", "X-FocusPet-Token": day_tok},
+                    ), timeout=3) as r_ru:
+                        self.assertTrue(json.loads(r_ru.read().decode("utf-8")).get("db_updated"))
+                    self.assertEqual(store.analysis_overlapping(st_ur, et_ur)[0]["source"], "user_rules")
+
+                    # 只改 on_task -> 再点回「不标」(revert_on_task=True) 必须还原 DB on_task 与非 manual 来源
+                    st_ot, et_ot = _ts(19, 0), _ts(19, 20)
+                    store.insert_analysis("ot1", [{
+                        "start_ts": st_ot, "end_ts": et_ot, "category": "deep_work",
+                        "activity": "写代码", "on_task": 1, "confidence": 0.9,
+                        "evidence": "Code.exe", "source": "rules",
+                    }])
+                    store.replace_blocks(day, [
+                        dict(b) for b in store.blocks(day)
+                    ] + [{
+                        "start_ts": st_ot, "end_ts": et_ot, "category": "deep_work",
+                        "activity": "写代码", "on_task": 1, "confidence": 0.9,
+                    }])
+                    with urllib.request.urlopen(urllib.request.Request(
+                        f"http://127.0.0.1:{srv.port}/api/golden",
+                        data=json.dumps({
+                            "date": day, "start_ts": st_ot, "end_ts": et_ot,
+                            "expected_category": "", "expected_on_task": False, "apply_to_db": True,
+                        }).encode("utf-8"),
+                        method="POST",
+                        headers={"Content-Type": "application/json", "X-FocusPet-Token": day_tok},
+                    ), timeout=3) as r_ot1:
+                        self.assertTrue(json.loads(r_ot1.read().decode("utf-8")).get("db_updated"))
+                    self.assertEqual(store.block_by_range(day, st_ot, et_ot)["on_task"], 0)
+                    self.assertEqual(store.analysis_overlapping(st_ot, et_ot)[0]["source"], "manual")
+
+                    with urllib.request.urlopen(urllib.request.Request(
+                        f"http://127.0.0.1:{srv.port}/api/golden",
+                        data=json.dumps({
+                            "date": day, "start_ts": st_ot, "end_ts": et_ot,
+                            "expected_category": "", "expected_on_task": None, "revert_on_task": True,
+                        }).encode("utf-8"),
+                        method="POST",
+                        headers={"Content-Type": "application/json", "X-FocusPet-Token": day_tok},
+                    ), timeout=3) as r_ot2:
+                        self.assertTrue(json.loads(r_ot2.read().decode("utf-8")).get("db_updated"))
+                    self.assertEqual(store.block_by_range(day, st_ot, et_ot)["on_task"], 1)
+                    self.assertEqual(store.analysis_overlapping(st_ot, et_ot)[0]["source"], "rules")
+
+                    # R8 回归 4：超 1MB POST 请求体优雅返回 400（不发生连接重置），且热轮换令牌立即作废旧令牌
+                    oversize = b"{" + b" " * (1024 * 1024 + 128) + b"}"
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_big:
+                        urllib.request.urlopen(urllib.request.Request(
+                            f"http://127.0.0.1:{srv.port}/api/golden",
+                            data=oversize, method="POST",
+                            headers={"Content-Type": "application/json", "X-FocusPet-Token": day_tok},
+                        ), timeout=5)
+                    self.assertEqual(ctx_big.exception.code, 400)
+
+                    srv.rotate_token()
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_old_tok:
+                        urllib.request.urlopen(urllib.request.Request(
+                            f"http://127.0.0.1:{srv.port}/api/golden?day={day}",
+                            headers={"X-FocusPet-Token": day_tok},
+                        ), timeout=3)
+                    self.assertEqual(ctx_old_tok.exception.code, 401)
+                    new_day_tok = get_day_token(store, day)
+                    with urllib.request.urlopen(urllib.request.Request(
+                        f"http://127.0.0.1:{srv.port}/api/golden?day={day}",
+                        headers={"X-FocusPet-Token": new_day_tok},
+                    ), timeout=3) as r_new_tok:
+                        self.assertEqual(r_new_tok.status, 200)
+
+                    # R8 回归 5：import_labels 遇非法非数字 start_ts 跳过不炸整批；纯学习日渲染 other-stub
+                    bad_imp = t / "imp_bad_ts.json"
+                    bad_imp.write_text(json.dumps({"items": [
+                        {"date": day, "start_ts": "not-an-int", "end_ts": "bad", "expected_category": "learning"},
+                    ]}), encoding="utf-8")
+                    res_bi = golden.import_labels(store, rs, bad_imp, golden_path=t / "g_bi.json")
+                    self.assertEqual(res_bi["imported"], 0)
+
+                    store.replace_blocks("2026-10-16", [{
+                        "start_ts": int(datetime(2026, 10, 16, 9, 0).timestamp()),
+                        "end_ts": int(datetime(2026, 10, 16, 11, 0).timestamp()),
+                        "category": "learning", "activity": "看课程", "on_task": 1, "confidence": 0.9,
+                    }])
+                    mp2 = summary.render_period(cfg, store, "monthly", today=_date(2026, 10, 31), open_browser=False)
+                    self.assertIn("other-stub", mp2.read_text(encoding="utf-8"))
                 finally:
                     srv.stop()
                     store.close()

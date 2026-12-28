@@ -41,20 +41,10 @@ QFrame#hdiv {
     max-height: 1px;
 }
 
-/* ---------- 状态圆点 + 无边框克制状态签（避免误判为可点击按钮） ---------- */
+/* ---------- 状态圆点 + 极简状态文字（无药丸底色） ---------- */
 QFrame#statusBadge {
-    background-color: #EDF3EF;
+    background: transparent;
     border: none;
-    border-radius: 11px;
-}
-QFrame#statusBadge[status="running"] {
-    background-color: #EDF3EF;
-}
-QFrame#statusBadge[status="resting"] {
-    background-color: #FDF2E9;
-}
-QFrame#statusBadge[status="paused"] {
-    background-color: #ECEEEB;
 }
 QFrame#statusDot {
     min-width: 8px;
@@ -254,6 +244,19 @@ QPushButton#danger:hover, QPushButton#danger:focus {
 QPushButton#danger:pressed {
     background-color: #FEE2E2;
 }
+QPushButton#quietDanger {
+    background: transparent;
+    color: #6B7280;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 4px 10px;
+    font-size: 12px;
+}
+QPushButton#quietDanger:hover, QPushButton#quietDanger:focus {
+    background-color: #FEF2F2;
+    border-color: #E5B8B8;
+    color: #991B1B;
+}
 
 /* ---------- 表单控件（统一素纸矢量箭头与齐平高度，告别原生拼接感） ---------- */
 QComboBox, QSpinBox, QDoubleSpinBox, QTimeEdit, QLineEdit {
@@ -345,9 +348,12 @@ QCheckBox {
     spacing: 7px;
     color: #171B21;
     font-size: 13px;
+    padding: 2px 4px;
+    border-radius: 4px;
 }
 QCheckBox:focus {
     color: #1B4965;
+    background-color: #EDF3F7;
 }
 QCheckBox:disabled {
     color: #7B8591;

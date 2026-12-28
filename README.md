@@ -4,20 +4,19 @@
 
 <h1>余光 · FocusPet</h1>
 
-<p>一个用余光看着你的 Windows 桌面小工具：不录屏、不上传、不评判。<br/>
-白天走神太久时轻轻提醒一下，晚上给你一份诚实的时间账单。</p>
+<p>一个跑在 Windows 桌面的个人时间记录工具：默认全程本地、不录屏、不主动上传。<br/>
+白天偏离目标太久时轻轻提醒，晚上生成一份带时间轴和证据的本地网页账单。</p>
 
 <p>
   <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11-0f172a?style=flat-square&logo=windows" alt="Windows 10/11" />
   <img src="https://img.shields.io/badge/Python-3.11%2B-1e40af?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+" />
-  <img src="https://img.shields.io/badge/Run-100%25%20Local-15803d?style=flat-square" alt="Local" />
+  <img src="https://img.shields.io/badge/Default-Offline%20Local-15803d?style=flat-square" alt="Offline Local" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-475569?style=flat-square" alt="MIT License" /></a>
 </p>
 
 <p>
   <strong>简体中文</strong> | <a href="README_EN.md">English</a>
   &nbsp;&nbsp;·&nbsp;&nbsp;
-  <a href="#和其他工具的区别">和其他工具的区别</a> ·
   <a href="#主要功能">主要功能</a> ·
   <a href="#界面与报表预览">界面预览</a> ·
   <a href="#快速开始">快速开始</a> ·
@@ -33,38 +32,22 @@
 
 ---
 
-<a id="和其他工具的区别"></a>
-## 和其他工具的区别
-
-用电脑工作和学习时，很多人都会遇到类似的感觉：「我知道今天没干什么正事，但说不清具体是哪几个小时、被什么事切碎了。」
-
-| 对比项 | 传统窗口时长统计 | 番茄钟 / 手动打卡 | **余光 · FocusPet** |
-| :--- | :--- | :--- | :--- |
-| **分清同一个软件在干嘛** | 只按进程名记时长，分不清在编辑器或 AI 工具里干活还是闲聊 | 靠自己手动切换标签 | **内置几十条常见软件规则，多用途窗口可选接视觉模型看一眼画面** |
-| **打断工作节奏吗** | 不提醒，或固定弹窗 | 到点就强制提醒休息 | **不用手动计时；先定好今日目标，持续偏离一段时间才轻声提醒** |
-| **看网课会不会被当摸鱼** | 常常把视频网站一刀切算娱乐 | 需要手动归类 | **支持工作、学习、休闲、生活四类目标；看课程或查资料不会误判** |
-| **晚上复盘看什么** | 几个进程百分比饼图 | 几行打卡文字 | **带时间轴和截图证据的本地网页账单，可按周、按月汇总** |
-| **数据存在哪** | 不少商业软件需要同步云端 | 多数要求登录账号 | **全存在自己硬盘里，敏感软件连窗口标题都不会记录** |
-
-> **只适合装在自己电脑上自用。**
-> 它不是员工监控，也不是家长管控软件，请不要装到别人的电脑上。默认全程不联网、不做连续录屏，所有记录都留在本地。
-
----
-
 <a id="主要功能"></a>
 ## 主要功能
 
-- **自动记账，不联网也能用**
-  - 每隔几秒记录当前前台窗口，内置几十条常见软件分类规则，覆盖代码编辑器、终端、文档、常用网站和游戏。不接任何大模型也能离线正常分类。
-  - 遇到浏览器网页或 AI 客户端这类同一个窗口可能干不同事的程序，可选接入视觉模型，只在需要时看一眼画面再归类。
-- **先定目标，才算跑偏**
-  - 没设定「今日目标」时只记账不提醒；设好目标后（支持面板一键选常用预设），才会关注你有没有跑偏。
-  - 持续偏离目标一段时间才会提醒；如果你正在看课程、查其他资料，或者打开了面板里的「小休」开关，都不会打扰你。
-- **桌面小宠轻提醒**
-  - 桌宠「菊鸳」支持「始终置顶」「只在桌面显示」「不显示」三档切换。走神久了会探头说一句，连续专注够久时也会夸一句。
-- **晚上出账单，随时可回看和纠错**
-  - 每天 22:00（时间可在面板里改）生成当天的网页版时间账单，每周日出周报，月末出月报。
-  - 展开任一时间段就能看窗口统计和对应截图（点击可放大）；哪一段判错了，可以在控制面板「纠错与习惯…」或日报里直接修正，勾选「记住规则」「免提醒」后只存进本机个人规则库，以后新采集到的同类窗口自动按你的习惯走。
+> 仅限装在自己电脑上自用，不要用于监控他人。默认完全离线运行，记录只存在本机硬盘。
+
+- **离线自动记账**
+  - 每隔几秒记录当前前台窗口，内置常见软件与网站分类规则（编辑器、终端、办公文档、学习网站、视频与游戏等），不接任何大模型即可离线使用。
+  - 遇到浏览器或 AI 客户端这类多用途窗口，可选接入兼容 OpenAI 接口的视觉模型，只在需要时看一眼画面再归类。
+- **先定目标，才作提醒**
+  - 没填「今日目标」时只静默统计，从不弹窗打扰。
+  - 设好目标并选定类型（工作 / 学习 / 休闲 / 生活 / 自动）后，持续偏离目标一段时间才会温和提醒；期间看网课、查资料或开启「小休」都不会被打断。
+- **轻量桌面小宠**
+  - 桌宠「菊鸳」支持「始终置顶」「只在桌面显示」「不显示」三档切换，支持自由踱步开关与右键快速免打扰。
+- **本地网页账单与个人习惯**
+  - 每晚按设定时间（默认 22:00）生成单文件 HTML 日报，周末出周报、月末出月报；点击任意时间段可查看窗口依据与截图。
+  - 发现误判时，可在控制面板「纠错与习惯…」或日报行内直接修正；勾选「记住规则」「免提醒」后仅存入本机个人规则库，以后同类窗口自动按你的习惯归类。
 
 ---
 
@@ -75,17 +58,17 @@
   <tr>
     <td width="38%" align="center" valign="top">
       <img src="focuspet/docs/panel-sample.png" alt="控制面板预览" /><br/>
-      <sub><b>控制面板</b>：改今日目标、一键预设、小休开关、看今日汇总与打开报表</sub>
+      <sub><b>控制面板</b>：设定今日目标、快捷预设、小休开关与报表入口</sub>
     </td>
     <td width="62%" align="center" valign="top">
       <img src="focuspet/docs/weekly-sample.png" alt="每周汇总预览" /><br/>
-      <sub><b>每周汇总</b>：每日专注与消耗柱状图、各类别耗时、逐日明细与下周建议</sub>
+      <sub><b>每周汇总</b>：每日专注与消耗柱状图、分类占比与逐日明细</sub>
     </td>
   </tr>
   <tr>
     <td colspan="2" align="center">
       <img src="focuspet/docs/monthly-sample.png" width="840" alt="本月汇总预览" /><br/>
-      <sub><b>本月汇总</b>：全月节奏与上月对比（汇总只读取时间段数据，旧截图清理后也不影响回看）</sub>
+      <sub><b>本月汇总</b>：全月节奏与上月对比（旧截图清理后仍可回看历史汇总）</sub>
     </td>
   </tr>
 </table>
@@ -95,34 +78,32 @@
 <a id="快速开始"></a>
 ## 快速开始
 
-环境要求：**Windows 10 / 11** + **Python 3.11+**（推荐 3.12）。
+运行环境：**Windows 10 / 11** + **Python 3.11+**（推荐 3.12）。
 
 ```powershell
-# 1. 在仓库根目录（包含 focuspet/ 文件夹的位置）安装依赖
+# 1. 在仓库根目录创建虚拟环境并安装依赖
 python -m venv .venv
 .venv\Scripts\activate
 pip install -r focuspet\requirements.txt
 
-# 2. 先看效果：用虚拟演示数据生成一份示例日报（不会动你的真实屏幕和记录）
+# 2. 用虚拟演示数据预览效果（不读取真实屏幕，不写真实库）
 python -m focuspet --demo
 
-# 3. 测试一次采集并正式启动（托盘 + 桌宠 + 控制面板）
+# 3. 验证单次采集并正式启动（托盘 + 桌宠 + 控制面板）
 python -m focuspet --once
 python -m focuspet --panel
 ```
 
-> **两条小提示：**
-> 1. 务必在仓库根目录运行 `python -m focuspet`（先 `cd focuspet` 会提示找不到模块）。
-> 2. 跑起来之后，在面板里写一句今天要做的事（例如 `写论文第3章`、`看网课复习`），才会开启偏离提醒。
+> 请在仓库根目录执行 `python -m focuspet`（先 `cd focuspet` 会找不到包）。启动后在面板填写今日目标，才会开启偏离提醒。
 
 ---
 
-## 更多设置与说明
+## 更多设置与命令
 
 <details>
-<summary>做成桌面快捷方式与开机自启（不用每次开命令行）</summary>
+<summary>桌面快捷方式与开机自启</summary>
 
-在仓库根目录运行下面几行 PowerShell，即可在桌面生成无黑框快捷方式：
+在仓库根目录执行以下 PowerShell 脚本，即可在桌面创建无黑框快捷方式：
 
 ```powershell
 $pythonw = (Resolve-Path ".venv\Scripts\pythonw.exe").Path
@@ -135,31 +116,31 @@ $lnk.IconLocation = "$PWD\focuspet\assets\icon.ico"
 $lnk.Save()
 ```
 
-- 如果仓库所在文件夹名带中文，Windows 可能会把 `.ico` 图标显示成空白；把图标复制到纯英文目录再指过去即可，不影响程序运行。
-- 需要开机自启可在控制面板里直接勾选，也可以运行：`.venv\Scripts\python.exe focuspet\scripts\autostart.py install`。
+- 如果仓库所在文件夹名含中文，Windows 可能把 `.ico` 图标显示为空白；将图标复制到纯英文目录再指定即可。
+- 开机自启可在控制面板直接勾选，或执行：`.venv\Scripts\python.exe focuspet\scripts\autostart.py install`。
 
 </details>
 
 <details>
-<summary>接入视觉模型（可选，不配也能用）</summary>
+<summary>接入视觉模型（可选，不配也能离线使用）</summary>
 
-不填任何接口时全程纯本地运行。如果想让视觉模型帮忙识别规则认不出的网页或应用画面，可以接入任何兼容 OpenAI 接口的多模态模型（下方以免费的智谱 GLM-4V-Flash 为例）：
+默认不填接口时全程离线。如需让视觉模型协助判断多用途窗口，可接入任意兼容 OpenAI 接口的多模态模型（远端接口须使用 `https://`，本机回环如 Ollama 可用 `http://`）：
 
 ```powershell
-setx FOCUSPET_KEY "你的API_Key"   # 写进用户环境变量，不要把 Key 直接写进配置文件
+setx FOCUSPET_KEY "你的API_Key"   # 存入用户环境变量，不要把 Key 写进 config.yaml
 ```
 
-然后打开首次运行后生成的 `focuspet/config.yaml`，修改 `analyze` 小节：
+打开首次运行后生成的 `focuspet/config.yaml`，修改 `analyze` 段落：
 
 ```yaml
 analyze:
   mode: cloud
   endpoint: "https://open.bigmodel.cn/api/paas/v4"
   model: "glm-4v-flash"
-  max_tokens: 1024               # GLM-4V 系列上限为 1024
+  max_tokens: 1024
 ```
 
-保存后重启程序生效。详见 [使用手册](focuspet/README.md)。
+保存后重启生效。更多选项见 [使用手册](focuspet/README.md)。
 
 </details>
 
@@ -168,28 +149,27 @@ analyze:
 
 ```powershell
 python -m focuspet --panel               # 打开或唤起控制面板
-python -m focuspet --headless            # 只在后台记录，不显示桌面小宠
+python -m focuspet --headless            # 无界面后台记录
 python -m focuspet --report              # 生成并打开今日日报
 python -m focuspet --render-all-reports  # 重新生成全部历史日报
 python -m focuspet --weekly              # 生成并打开本周周报
 python -m focuspet --monthly             # 生成并打开本月月报
-python -m focuspet --duration 60         # 运行 60 秒自检后退出
+python -m focuspet --rotate-token        # 轮换并作废所有旧日报的本机回写令牌
+python -m focuspet --duration 60         # 试运行 60 秒后退出
 ```
 
-更多设置项与使用细节可查看 [focuspet/README.md](focuspet/README.md)。
+完整说明见 [focuspet/README.md](focuspet/README.md)。
 
 </details>
 
 <details>
-<summary>参与贡献（开发者参考）</summary>
+<summary>参与贡献</summary>
 
-欢迎提交 Issue 或 Pull Request。如果你想自己改动规则，可以直接编辑 [rules.yaml](focuspet/config/rules.yaml)；改动代码后请先在仓库根目录跑一遍本地测试，确认全部通过再提交：
+欢迎提交 Issue 或 Pull Request。调整默认分类规则可直接编辑 [rules.yaml](focuspet/config/rules.yaml)；提交代码前请在仓库根目录运行全部单元测试：
 
 ```powershell
 python -m unittest discover -s tests -v
 ```
-
-完整的设计背景资料见 [余光_流程_大纲_设计方案_v1.1.docx](余光_流程_大纲_设计方案_v1.1.docx)（源文件在 `content/`）。
 
 </details>
 
@@ -198,29 +178,32 @@ python -m unittest discover -s tests -v
 <a id="隐私说明"></a>
 ## 隐私说明
 
-- **默认不联网**：只有当你在配置里主动填写了模型接口地址时，才会向外发送画面；否则所有数据全程只待在本机。
-- **截图定期清理**：截屏只保存在本机 `focuspet/data/shots/`（含校准归档图 `golden_shots/`），默认保留 7 天后自动删除；撤销/清除校准时自动删去无引用归档图。
-- **敏感窗口跳过**：密码管理器、网银等窗口不截图也不记标题；标题里带「密码 / 转账 / 支付 / 身份证 / 银行卡」会自动隐藏为 `<sensitive>`。
-- **三档隐私模式**：可在设置里选择「全本地（仅连接本机 Ollama）」「脱敏上云（发图前裁掉任务栏，默认）」「只记元数据（绝不截图、完全不联网）」。
-- **个人规则独立隔离**：你自己通过纠错记下的习惯规则只存在本机 `focuspet/data/user_rules.yaml` 中（已在 `.gitignore` 忽略），**每位使用者彼此独立、绝不会上传到 GitHub，拉取最新版代码也不会覆盖你自己的规则**，并且严格只在本机参与判断、绝不发往任何外部接口。
-- **不含个人数据**：仓库 `.gitignore` 已排除数据库、配置文件、个人规则、截图与报表目录。
+- **默认离线，显式配置才联网**：不填写模型接口地址时所有数据留在本地；开启云端模型时仅向已配置的 `https://` 接口发送裁剪后的截图与非敏感窗口标题，且禁止 3xx 重定向。
+- **敏感窗口跳过截图与标题**：默认对密码管理器（KeePass / KeePassXC / 1Password / Bitwarden）与常见网银、支付窗口（支付宝、微信支付、各大银行网银页面等），以及标题含「密码 / 转账 / 支付 / 身份证 / 银行卡 / 网银 / 网上银行 / 手机银行」的窗口跳过截图，标题脱敏为 `<sensitive>`；无法读取进程名且标题为空的窗口同样不截图。
+- **三档隐私模式**：可在「偏好设置」中切换：
+  - **脱敏上云（默认）**：发图前按前台窗口裁切或裁掉任务栏，只连已配置的 `https://` 接口；
+  - **全本地**：仅允许连接本机回环接口（如本机 Ollama），拦截所有外部地址且禁用系统代理；
+  - **只记元数据**：绝不截图、完全不联网。
+- **自动定期清理**：截图（含校准归档图与演示图）默认保留 7 天，窗口明细默认保留 30 天，到期自动删除；删图前自动断开旧日报中的图片引用。
+- **个人规则严格隔离**：你记下的习惯规则只保存在本机 `focuspet/data/user_rules.yaml`（已在 `.gitignore` 排除），不随仓库上传、更新代码不被覆盖，且绝不写入任何外部模型提示词。
+- **日报回写令牌可随时作废**：每份日报内嵌仅限当日的本机回写令牌；若误将日报 HTML 分享给他人，可在「偏好设置 → 数据与缓存」点击「作废旧日报令牌」或运行 `--rotate-token` 立即失效。
 
 ---
 
 <a id="后续计划"></a>
 ## 后续计划
 
-- [x] 日常窗口记录、默认规则与本地个人习惯规则（支持免提醒豁免及界面管理）
+- [x] 本地窗口记录、默认规则与本机个人习惯规则管理
 - [x] 今日目标声明、小休开关、温和提醒与桌面小宠
-- [x] 每日时间账单、每周汇总与每月汇总本地网页报告
-- [ ] 打包为独立安装包，不用自己配 Python 环境即可直接运行
-- [ ] 跨月时间趋势图表与年度总结
+- [x] 日报、周报与月报单文件本地网页报告
+- [ ] 打包为独立可执行程序，免配置 Python 环境
+- [ ] 跨月趋势图表与年度汇总
 
 ---
 
 ## 鸣谢与素材许可
 
 - 最初的想法来自 **yv-bai**，也是本项目的重要参与者。
-- 本仓库**代码与文档**以 [MIT](LICENSE) 许可发布；**第三方桌宠动作素材**有独立的使用限制，**不适用 MIT 许可**：
-  - **桌宠动画素材**：来自 [hunmer/aboutme-pets](https://github.com/hunmer/aboutme-pets) 的 `pets/claude` 包，上游归属 [PC2005-cloud/dsh-pet](https://github.com/PC2005-cloud/dsh-pet)。已获素材作者许可用于本项目（非商用二创、公开仓库），须遵守：**禁止商用；在公开渠道使用或分发须署名上游仓库**。转换后的文件见 `focuspet/assets/pet/juyuan-pack/`，具体说明见 [`ASSETS-LICENSE.md`](focuspet/assets/pet/juyuan-pack/ASSETS-LICENSE.md)。
+- 本仓库**代码与文档**以 [MIT](LICENSE) 许可发布；**第三方桌宠动作素材**有独立使用限制，**不适用 MIT 许可**：
+  - **桌宠动画素材**：来自 [hunmer/aboutme-pets](https://github.com/hunmer/aboutme-pets) 的 `pets/claude` 包，上游归属 [PC2005-cloud/dsh-pet](https://github.com/PC2005-cloud/dsh-pet)。已获素材作者许可用于本项目（非商用二创、公开仓库），须遵守：**禁止商用；在公开渠道使用或分发须署名上游仓库**。转换后的文件见 `focuspet/assets/pet/juyuan-pack/`，详见 [`ASSETS-LICENSE.md`](focuspet/assets/pet/juyuan-pack/ASSETS-LICENSE.md)。
   - **角色静态立绘**：`focuspet/assets/pet/juyuan/pose.png` 为本项目原创美术，随代码仓库按 MIT 发布。

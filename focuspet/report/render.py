@@ -18,8 +18,8 @@ import time
 from pathlib import Path
 from string import Template
 
-from .. import config
-from ..analyze import aggregate, golden
+from .. import config, maintenance
+from ..analyze import aggregate, golden, vlm
 from ..capture.store import day_of
 from ..label_server import TOKEN_HEADER, _valid_day, get_day_token
 from ..log import get
@@ -238,27 +238,35 @@ def _cards(d: dict) -> str:
     per_hour = (m["switches"] / (m["awake_minutes"] / 60.0)) if m["awake_minutes"] >= 30 else 0
     if m.get("goal_tracked", True):
         focus_card = ("is-focus", aggregate.fmt_duration(m["focus_minutes"]), "深度专注",
-                      "≥ 25 分钟连续段")
+                      "", "目标内单段 ≥ 25 分钟的深度工作累计")
         if m["focus_minutes"] <= 0 and m["deep_minutes"] > 0:
             focus_card = ("is-focus", aggregate.fmt_duration(m["focus_minutes"]), "深度专注",
-                          f"未满 25 分 · 深度工作 {aggregate.fmt_duration(m['deep_minutes'])}")
+                          f"深度工作 {aggregate.fmt_duration(m['deep_minutes'])}（均未满 25 分）",
+                          "目标内单段 ≥ 25 分钟才计入深度专注")
     else:
         # 没声明目标时不要写「0 分钟」——那不是成绩差，是没测量
         focus_card = ("", "未统计", "深度专注",
-                      f"未声明目标 · 深度工作 {aggregate.fmt_duration(m['deep_minutes'])}")
+                      f"深度工作 {aggregate.fmt_duration(m['deep_minutes'])}",
+                      "未声明今日目标，不统计任务内专注")
     cons_cls = "is-consume" if m["consumption_minutes"] > 0 else ""
     longest_val = aggregate.fmt_duration(d["longest_focus"]) if d["longest_focus"] > 0 else "0 分钟"
     items = [
         focus_card,
-        (cons_cls, aggregate.fmt_duration(m["consumption_minutes"]), "消耗时长", "娱乐 + 无目的浏览"),
-        ("", ratio, "有效比", "工作与学习 ÷ 在电脑前"),
-        ("", longest_val, "最长专注" if m.get("goal_tracked", True) else "最长深度工作",
-         "今日单段任务内专注" if m.get("goal_tracked", True) else "今日单段深度工作"),
-        ("", f"{m['switches']} 次", "切换次数", f"约每小时 {per_hour:.1f} 次"),
+        (cons_cls, aggregate.fmt_duration(m["consumption_minutes"]), "消耗时长", "", "娱乐与无目的浏览合计"),
+        ("", ratio, "有效比", "", "工作与学习时长 ÷ 在电脑前时长"),
+        ("", longest_val, "最长专注" if m.get("goal_tracked", True) else "最长深度工作", "",
+         "今日最长单段连续专注" if m.get("goal_tracked", True) else "今日最长单段深度工作"),
+        ("", f"{m['switches']} 次", "切换次数", f"每小时 {per_hour:.1f} 次" if per_hour > 0 else "",
+         "跨类别切换次数"),
     ]
-    return "\n".join(
-        f'<div class="metric{" " + cls if cls else ""}"><b>{_esc(v)}</b><span>{_esc(k)}</span>'
-        f'<small>{_esc(s)}</small></div>' for cls, v, k, s in items)
+    out = []
+    for cls, v, k, s, tip in items:
+        sub_html = f"<small>{_esc(s)}</small>" if s else ""
+        out.append(
+            f'<div class="metric{" " + cls if cls else ""}" title="{_esc(tip)}">'
+            f'<b>{_esc(v)}</b><span>{_esc(k)}</span>{sub_html}</div>'
+        )
+    return "\n".join(out)
 
 
 def _ruler() -> str:
@@ -313,7 +321,7 @@ def _nav_links(day: str, is_demo: bool) -> str:
             links.append(f'<a href="weekly-{_esc(wk)}.html">本周汇总</a>')
     except ValueError:
         pass
-    return "".join(links) if links else '<span class="tag-static">余光 · 本地时间账单</span>'
+    return "".join(links) if links else ""
 
 
 def _filter_bar_html(enable_labeling: bool) -> str:
@@ -399,9 +407,11 @@ def _label_box(saved: dict | None, dom_proc: str = "", dom_title: str = "",
         + '<button type="button" class="lbl-save-btn lbl-kw-save">保存</button>'
         + f'<span class="lbl-proc-hint">{proc_hint}</span>'
         + '</div>'
-        '<div class="lbl-row"><span class="lbl-cap">备注：</span>'
-        + f'<input class="lbl-note" type="text" aria-label="本段校准备注" value="{_esc(note)}" placeholder="可选，回车或点保存">'
+        '<div class="lbl-row lbl-note-row"><span class="lbl-cap">备注：</span>'
+        '<div class="lbl-input-wrap">'
+        + f'<input class="lbl-note" type="text" aria-label="本段校准备注" value="{_esc(note)}" placeholder="可选，回车保存">'
         '<button type="button" class="lbl-save-btn lbl-note-save">保存</button>'
+        '</div>'
         '<span class="lbl-msg" aria-live="polite"></span></div></div>'
     )
 
@@ -441,13 +451,11 @@ def _blocks(d: dict, existing: dict[str, dict] | None = None,
             )
         )
 
-        from ..analyze.vlm import safe_data_image_path
-
         shot_ref = None if is_sens_blk else b.get("shot_ref")
-        safe_path = safe_data_image_path(shot_ref) if shot_ref else None
+        safe_path = vlm.safe_data_image_path(shot_ref) if shot_ref else None
         if not is_sens_blk and safe_path is None and saved:
             archived_ref = (saved.get("shot_ref") or "").strip()
-            archived_safe = safe_data_image_path(archived_ref) if archived_ref else None
+            archived_safe = vlm.safe_data_image_path(archived_ref) if archived_ref else None
             if archived_safe is not None:
                 shot_ref = archived_ref
                 safe_path = archived_safe
@@ -475,7 +483,7 @@ def _blocks(d: dict, existing: dict[str, dict] | None = None,
                        f'{ts_txt}{_esc(shot_proc or "未知窗口")}{warn}</p>')
             rel_img = safe_path.relative_to(Path(config.DATA).resolve()).as_posix()
             img = (
-                f'<img src="../{_esc(rel_img)}" alt="证据截图" loading="lazy"'
+                f'<img src="../{_esc(rel_img)}" class="ev-shot" alt="证据截图" loading="lazy"'
                 f' tabindex="0" role="button" aria-label="点击放大查看证据截图">{cap}'
             )
             has_shot = True
@@ -770,6 +778,7 @@ def _label_script_html(day: str, port: int, token: str = "") -> str:
     var origAct = row.getAttribute('data-orig-act') || '';
     var curCatNow = row.getAttribute('data-cat') || '';
     var wantRevert = Boolean(opts.revertToOrig || (opts.clearAll && origCat && curCatNow !== origCat));
+    var wantRevertOt = Boolean(opts.revertOnTask);
     if(opts.clearAll || opts.revertToOrig){
       st.expected_category = '';
       st.expected_on_task = null;
@@ -822,6 +831,9 @@ def _label_script_html(day: str, port: int, token: str = "") -> str:
       item.orig_activity = origAct;
       // 撤销走服务端 revert_to_orig 专用分支，不走 apply_to_db 覆盖
       item.apply_to_db = false;
+    } else if(wantRevertOt && !st.expected_category){
+      item.revert_on_task = true;
+      item.apply_to_db = false;
     }
     var sig = JSON.stringify(item);
     if(opts.dedupe && row._lastSavedSig === sig){
@@ -858,6 +870,8 @@ def _label_script_html(day: str, port: int, token: str = "") -> str:
               updateRowHeading(row, origCat, origAct);
               if(rerenderBtn) rerenderBtn.classList.remove('hidden');
             }
+          } else if(wantRevertOt && res.db_updated){
+            if(rerenderBtn) rerenderBtn.classList.remove('hidden');
           } else if(res.db_updated && st.expected_category){
             var newAct = (st.expected_category !== origCat)
               ? ('人工修正：' + (LABELS[st.expected_category] || st.expected_category))
@@ -870,10 +884,14 @@ def _label_script_html(day: str, port: int, token: str = "") -> str:
           applyRow(row, st);
           if(wantRevert){
             setRowMsg(row, res.db_updated ? '已撤销校准并恢复原分类' : '已清除偏好（账单时段未还原）', res.db_updated ? 'ok' : 'warn');
+          } else if(wantRevertOt){
+            setRowMsg(row, res.db_updated ? '已清除目标符合度并恢复默认判断' : '已清除目标符合度偏好', 'ok');
           } else if(res.rule_saved && res.db_updated){
             setRowMsg(row, '已修正账单并记住本机规则', 'ok');
           } else if(res.rule_saved){
             setRowMsg(row, '已记住本机规则（后续即生效）', 'ok');
+          } else if(st.remember_rule && !res.rule_saved && row.getAttribute('data-vol') === '1'){
+            setRowMsg(row, '规则未保存：多用途软件关键词须为本段窗口标题中的至少 2 个字', 'warn');
           } else if(res.db_updated && !st.expected_category && st.expected_on_task !== null){
             setRowMsg(row, '已同步目标符合度到账单', 'ok');
           } else if(res.db_updated){
@@ -1045,12 +1063,17 @@ def _label_script_html(day: str, port: int, token: str = "") -> str:
       btn.addEventListener('click', function(){
         var prevState = rowState(row);
         var val = btn.getAttribute('data-val') || '';
+        if(val !== '' && prevState.expected_category === val){
+          return;
+        }
         row.querySelectorAll('.lbl-btn:not(.clear):not(.lbl-undo)').forEach(function(b){
           var on = (val !== '' && b === btn);
           b.classList.toggle('active', on);
           b.setAttribute('aria-pressed', on ? 'true' : 'false');
         });
-        saveRow(row, {clearAll: val === '', prevState: prevState});
+        var isClear = (val === '');
+        var revertOtOnClear = isClear && !prevState.expected_category && prevState.expected_on_task !== null;
+        saveRow(row, {clearAll: isClear, revertOnTask: revertOtOnClear, prevState: prevState});
       });
     });
     var undoBtn = row.querySelector('.lbl-undo');
@@ -1062,13 +1085,18 @@ def _label_script_html(day: str, port: int, token: str = "") -> str:
     row.querySelectorAll('.lbl-ot').forEach(function(btn){
       btn.addEventListener('click', function(){
         var prevState = rowState(row);
+        var nextOt = parseOt(btn.getAttribute('data-ot'));
+        if(prevState.expected_on_task === nextOt){
+          return;
+        }
         row.querySelectorAll('.lbl-ot').forEach(function(b){
           b.classList.remove('active');
           b.setAttribute('aria-pressed', 'false');
         });
         btn.classList.add('active');
         btn.setAttribute('aria-pressed', 'true');
-        saveRow(row, {prevState: prevState});
+        var wantRevOt = (nextOt === null && prevState.expected_on_task !== null && !prevState.expected_category);
+        saveRow(row, {prevState: prevState, revertOnTask: wantRevOt});
       });
     });
     var ruleEl = row.querySelector('.lbl-rule');
@@ -1341,9 +1369,10 @@ def render_day(cfg: dict, store, day: str | None = None,
     folder.mkdir(parents=True, exist_ok=True)
     name = out_name or f"{day}.html"
     path = folder / name
-    tmp = folder / f".{name}.{os.getpid()}.{threading.get_ident()}.tmp"
-    tmp.write_text(out, encoding="utf-8")
-    os.replace(tmp, path)
+    with maintenance.REPORT_IO_LOCK:
+        tmp = folder / f".{name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        tmp.write_text(out, encoding="utf-8")
+        os.replace(tmp, path)
     log.info("日报已生成：%s（%d 字节，覆盖同日旧版）", path, path.stat().st_size)
 
     if open_browser is None:

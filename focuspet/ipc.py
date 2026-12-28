@@ -7,6 +7,8 @@
 """
 from __future__ import annotations
 
+import hmac
+import secrets
 import socket
 import threading
 
@@ -18,25 +20,45 @@ log = get("ipc")
 PORT_FILE = config.DATA / "ipc.port"
 
 
+def _read_endpoint() -> tuple[int, str] | None:
+    try:
+        lines = [ln.strip() for ln in PORT_FILE.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        if not lines:
+            return None
+        port = int(lines[0])
+        nonce = lines[1] if len(lines) >= 2 else ""
+        if not (1 <= port <= 65535) or not nonce:
+            return None
+        return port, nonce
+    except (OSError, ValueError):
+        return None
+
+
 def serve(handler) -> threading.Thread:
-    """后台线程监听本机端口，收到任意请求就调用 handler()。"""
+    """后台线程监听本机端口，收到带正确一次性口令的唤醒请求后调用 handler()。"""
 
     def loop() -> None:
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        nonce = secrets.token_hex(16)
+        expected = f"show {nonce}".encode("ascii")
         try:
             srv.bind(("127.0.0.1", 0))
             srv.listen(5)
             port = srv.getsockname()[1]
             PORT_FILE.parent.mkdir(parents=True, exist_ok=True)
-            PORT_FILE.write_text(str(port), encoding="utf-8")
+            PORT_FILE.write_text(f"{port}\n{nonce}\n", encoding="utf-8")
             log.info("唤醒端口已就绪：%d", port)
             while True:
                 conn, _ = srv.accept()
                 try:
                     conn.settimeout(1.0)
-                    conn.recv(64)
-                    handler()
+                    raw = conn.recv(128).splitlines()[:1]
+                    line = raw[0].strip() if raw else b""
+                    if line and hmac.compare_digest(line, expected):
+                        handler()
+                    else:
+                        log.debug("忽略口令不匹配的本地唤醒连接")
                 except Exception:
                     log.debug("处理唤醒请求失败", exc_info=True)
                 finally:
@@ -59,13 +81,13 @@ def serve(handler) -> threading.Thread:
 
 def request_show(timeout: float = 1.0) -> bool:
     """告诉正在运行的实例「把窗口显示出来」。没有实例在跑就返回 False。"""
-    try:
-        port = int(PORT_FILE.read_text(encoding="utf-8").strip())
-    except (OSError, ValueError):
+    ep = _read_endpoint()
+    if ep is None:
         return False
+    port, nonce = ep
     try:
         with socket.create_connection(("127.0.0.1", port), timeout=timeout) as s:
-            s.sendall(b"show\n")
+            s.sendall(f"show {nonce}\n".encode("ascii"))
         return True
     except OSError:
         return False

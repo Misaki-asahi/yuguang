@@ -4,20 +4,19 @@
 
 <h1>FocusPet · 余光</h1>
 
-<p>A quiet Windows desktop companion in your peripheral vision — no screen recording, no forced uploads, no judgment.<br/>
-Gently nudges you when you drift off-goal during the day, and gives you an honest timeline bill at night.</p>
+<p>A personal Windows time-tracking companion: offline by default, no screen recording, no unsolicited uploads.<br/>
+Nudges you gently when you drift off-goal during the day, and generates a local HTML timeline report at night.</p>
 
 <p>
   <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11-0f172a?style=flat-square&logo=windows" alt="Windows 10/11" />
   <img src="https://img.shields.io/badge/Python-3.11%2B-1e40af?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+" />
-  <img src="https://img.shields.io/badge/Run-100%25%20Local-15803d?style=flat-square" alt="Local" />
+  <img src="https://img.shields.io/badge/Default-Offline%20Local-15803d?style=flat-square" alt="Offline Local" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-475569?style=flat-square" alt="MIT License" /></a>
 </p>
 
 <p>
   <a href="README.md">简体中文</a> | <strong>English</strong>
   &nbsp;&nbsp;·&nbsp;&nbsp;
-  <a href="#how-it-differs">How It Differs</a> ·
   <a href="#features">Features</a> ·
   <a href="#previews">Previews</a> ·
   <a href="#quick-start">Quick Start</a> ·
@@ -27,45 +26,28 @@ Gently nudges you when you drift off-goal during the day, and gives you an hones
 
 <br/>
 
-<img src="focuspet/docs/preview.png" width="880" alt="FocusPet Daily Time Bill Preview" />
+<img src="focuspet/docs/preview.png" width="880" alt="FocusPet Daily Time Report Preview" />
 
 </div>
-
----
-
-<a id="how-it-differs"></a>
-## How It Differs
-
-Almost everyone who works or studies on a PC has felt this gap:
-> "I know I didn't get much done today, yet I can't tell which hours slipped away or what broke my focus into pieces."
-
-| Aspect | App Time Trackers | Pomodoro / Manual Timers | **FocusPet (余光)** |
-| :--- | :--- | :--- | :--- |
-| **Knowing what you actually did** | Tracks app names only; cannot tell coding vs. chatting in an AI tool | Relies on manual labels | **Built-in rules for common apps, plus optional vision model check for ambiguous windows** |
-| **Interrupting your flow** | Silent or rigid reminders | Forces breaks every 25 minutes | **No manual timer; nudges softly only after you set a goal and stay off-task** |
-| **Video courses & tutorials** | Often flags all video sites as entertainment | Requires manual switching | **Supports Work / Study / Casual / Life goal types; learning off-goal will not nag you** |
-| **Evening review** | Plain percentage pie charts | Short checklist logs | **Interactive local HTML timeline with screenshots, plus weekly & monthly summaries** |
-| **Where data lives** | Often synced to vendor servers | Usually requires an account | **Stored strictly on your own disk; sensitive apps never get screenshotted or logged by title** |
-
-> **Built for personal use on your own computer.**
-> It is not employee monitoring or parental control software — please do not install it on someone else's machine. Everything stays local unless you choose to connect your own model endpoint.
 
 ---
 
 <a id="features"></a>
 ## Features
 
-- **Automatic local tracking that works offline**
-  - Checks your active window every few seconds and classifies most apps and websites locally using built-in rules (editors, terminals, office docs, browsers, games, etc.) without needing an internet connection.
-  - For browsers or AI apps where one window can serve many purposes, you can optionally connect a vision model to glance at a screenshot only when needed.
-- **Goal-based nudges without nagging**
-  - With no daily goal set, FocusPet simply keeps a quiet log without reminding you.
-  - Once a goal is set (with one-click presets in the panel), it only nudges after sustained distraction. Studying, doing unrelated productive work, or toggling **Rest Mode** keeps alerts silent.
-- **Friendly desktop pet**
-  - The Juyuan desktop pet supports **Always on Top**, **Desktop Only**, and **Hidden** modes. She peeks out with a gentle reminder when you drift for too long, and gives a nod when you stay focused.
-- **Readable reports & personal habits**
+> Built strictly for personal use on your own PC — do not use it to monitor anyone else. Runs fully offline by default.
+
+- **Automatic offline tracking**
+  - Records your active window every few seconds and classifies common apps and sites locally with built-in rules (editors, terminals, office suites, docs, media, games) without needing any external model.
+  - For multi-purpose apps such as browsers or AI clients, you can optionally connect an OpenAI-compatible vision endpoint to check screenshots only when needed.
+- **Goal-based nudges**
+  - Without a daily goal set, FocusPet records quietly and never alerts you.
+  - Once you set a goal and type (Work / Study / Casual / Life / Auto), it nudges only after sustained off-task drift. Studying, looking up documentation, or turning on **Rest Mode** keeps alerts silent.
+- **Lightweight desktop pet**
+  - The Juyuan desktop pet supports **Always on Top**, **Desktop Only**, and **Hidden** modes, with optional screen wandering and quick right-click snooze.
+- **Local HTML reports & personal rules**
   - Generates standalone HTML daily reports at 22:00 (configurable), weekly summaries on Sundays, and monthly summaries at month-end.
-  - Click any segment to inspect window stats and zoom into its screenshot. If something was misclassified, fix it in the panel ("纠错与习惯…") or right inside the report — check **Remember Rule** or **Exempt Alerts** to save it locally into your personal rules without modifying repository files.
+  - Click any block to inspect window evidence and screenshots. Misclassifications can be fixed from the panel or right inside the daily report; checking **Remember Rule** or **Exempt Alerts** saves exclusively to your local personal rules.
 
 ---
 
@@ -76,17 +58,17 @@ Almost everyone who works or studies on a PC has felt this gap:
   <tr>
     <td width="38%" align="center" valign="top">
       <img src="focuspet/docs/panel-sample.png" alt="Control Panel Preview" /><br/>
-      <sub><b>Control Panel</b>: Daily goal, quick presets, Rest toggle, live summary & report links</sub>
+      <sub><b>Control Panel</b>: Daily goal, quick presets, Rest toggle & report links</sub>
     </td>
     <td width="62%" align="center" valign="top">
       <img src="focuspet/docs/weekly-sample.png" alt="Weekly Summary Preview" /><br/>
-      <sub><b>Weekly Summary</b>: Daily stacked bars, category breakdown, day-by-day table & next-week tip</sub>
+      <sub><b>Weekly Summary</b>: Daily focus vs. distraction bars, category split & daily table</sub>
     </td>
   </tr>
   <tr>
     <td colspan="2" align="center">
       <img src="focuspet/docs/monthly-sample.png" width="840" alt="Monthly Summary Preview" /><br/>
-      <sub><b>Monthly Summary</b>: Full-month focus trend compared with last month (preserved even after old screenshots expire)</sub>
+      <sub><b>Monthly Summary</b>: Monthly focus cadence compared with last month (preserved even after old screenshots expire)</sub>
     </td>
   </tr>
 </table>
@@ -99,12 +81,12 @@ Almost everyone who works or studies on a PC has felt this gap:
 Requirements: **Windows 10 / 11** + **Python 3.11+** (3.12 recommended).
 
 ```powershell
-# 1. Create a virtual environment from the repository root (the folder containing focuspet/)
+# 1. Create a virtual environment from the repository root
 python -m venv .venv
 .venv\Scripts\activate
 pip install -r focuspet\requirements.txt
 
-# 2. Preview safely with synthetic demo data (never touches your real screen or records)
+# 2. Preview safely with synthetic demo data (never touches your real screen or database)
 python -m focuspet --demo
 
 # 3. Test one capture tick and launch the app (tray + pet + control panel)
@@ -112,18 +94,16 @@ python -m focuspet --once
 python -m focuspet --panel
 ```
 
-> **Two quick notes:**
-> 1. Run `python -m focuspet` from the **repository root** (running it after `cd focuspet` will fail to locate the package).
-> 2. Write down your goal for the day in the Control Panel or tray menu to enable gentle off-task reminders.
+> Always run `python -m focuspet` from the **repository root** (not inside `focuspet/`). Set a daily goal in the panel to enable off-task reminders.
 
 ---
 
 ## More Options
 
 <details>
-<summary>Create a desktop shortcut & enable launch at startup</summary>
+<summary>Desktop shortcut & launch at startup</summary>
 
-Run this snippet in PowerShell from the repository root to add a console-free desktop shortcut:
+Run this snippet in PowerShell from the repository root to create a console-free desktop shortcut:
 
 ```powershell
 $pythonw = (Resolve-Path ".venv\Scripts\pythonw.exe").Path
@@ -136,20 +116,20 @@ $lnk.IconLocation = "$PWD\focuspet\assets\icon.ico"
 $lnk.Save()
 ```
 
-- You can toggle startup launch right inside the Control Panel, or run `.venv\Scripts\python.exe focuspet\scripts\autostart.py install`.
+- Toggle startup launch inside the Control Panel, or run `.venv\Scripts\python.exe focuspet\scripts\autostart.py install`.
 
 </details>
 
 <details>
 <summary>Connect a vision model (optional — works offline without it)</summary>
 
-By default FocusPet stays 100% offline. If you want an AI model to check ambiguous browser tabs or multi-purpose apps, connect any OpenAI-compatible vision endpoint (Zhipu `glm-4v-flash` shown below):
+FocusPet stays 100% offline unless you configure an endpoint. Remote endpoints require `https://`; local loopback endpoints (such as local Ollama) may use `http://`:
 
 ```powershell
 setx FOCUSPET_KEY "your_api_key"
 ```
 
-Then edit `focuspet/config.yaml` (created on first launch):
+Edit `focuspet/config.yaml` (created on first launch):
 
 ```yaml
 analyze:
@@ -173,6 +153,7 @@ python -m focuspet --report              # Generate and open today's report
 python -m focuspet --render-all-reports  # Regenerate all historical daily reports
 python -m focuspet --weekly              # Generate and open the weekly summary
 python -m focuspet --monthly             # Generate and open the monthly summary
+python -m focuspet --rotate-token        # Rotate and revoke all old daily report tokens
 python -m focuspet --duration 60         # Run a 60-second check and exit
 ```
 
@@ -181,9 +162,9 @@ See [focuspet/README.md](focuspet/README.md) for the full Chinese user manual.
 </details>
 
 <details>
-<summary>Contributing (for developers)</summary>
+<summary>Contributing</summary>
 
-Issues and Pull Requests are welcome. You can tweak app categorization directly in [rules.yaml](focuspet/config/rules.yaml). If you change any code, please run the unit test suite from the repository root before submitting:
+Issues and Pull Requests are welcome. You can adjust built-in categorization rules in [rules.yaml](focuspet/config/rules.yaml). Please run the unit test suite from the repository root before submitting changes:
 
 ```powershell
 python -m unittest discover -s tests -v
@@ -196,22 +177,25 @@ python -m unittest discover -s tests -v
 <a id="privacy"></a>
 ## Privacy
 
-- **Offline by default**: Nothing leaves your machine unless you explicitly fill in a model endpoint in settings.
-- **Automatic screenshot cleanup**: Screenshots stay under `focuspet/data/shots/` (along with archived calibration snapshots under `golden_shots/`) and are deleted automatically after 7 days by default; reverting or clearing a calibration removes unreferenced archived snapshots automatically.
-- **Sensitive apps skipped**: Password managers and banking tools are never screenshotted or logged by title; titles matching sensitive words are masked to `<sensitive>`.
-- **Three privacy modes**: Choose between local-only (strictly loopback endpoints such as local Ollama), masked (default — crops out the taskbar before sending images), or metadata-only (no screenshots and completely offline).
-- **Isolated personal rules**: Preferences you save from corrections live strictly in `focuspet/data/user_rules.yaml` (gitignored). Every user's rules stay independent, are never uploaded to GitHub, are never overwritten on `git pull`, and are never sent to any external endpoint.
-- **Clean repository**: Databases, user configs, personal rules, screenshots, and reports are excluded via `.gitignore`.
+- **Offline by default**: Nothing leaves your machine unless you explicitly configure a model endpoint. Remote endpoints must use `https://`, and HTTP 3xx redirects are rejected.
+- **Sensitive windows skipped**: Password managers (KeePass, KeePassXC, 1Password, Bitwarden), common online banking and payment windows (Alipay, WeChat Pay, major bank web portals, PayPal), and titles containing sensitive banking/credential keywords are never screenshotted and have titles masked to `<sensitive>`. Unidentifiable windows (empty process name and title) are also skipped.
+- **Three privacy modes** in Preferences:
+  - **Masked (default)**: Crops to the foreground window (or strips the taskbar) before sending to your configured `https://` endpoint;
+  - **Local-only**: Strictly allows loopback endpoints (such as local Ollama) and disables system proxies;
+  - **Metadata-only**: No screenshots and completely offline.
+- **Automatic cleanup**: Screenshots (including calibration snapshots and demo placeholders) expire after 7 days and window details after 30 days by default. Image references in older HTML reports are detached before deletion.
+- **Isolated personal rules**: Rules you save live strictly in `focuspet/data/user_rules.yaml` (gitignored). They are never committed, never overwritten on `git pull`, and never sent in any external model prompt.
+- **Revocable report tokens**: Each daily HTML report embeds a day-scoped local token. If you accidentally share a report file, revoke all old tokens immediately from **Preferences → Data & Cache** or via `python -m focuspet --rotate-token`.
 
 ---
 
 <a id="roadmap"></a>
 ## Roadmap
 
-- [x] Background window tracking, default rules & local per-user personal rules UI (with alert exemptions)
+- [x] Local window tracking, built-in rules & personal habits UI
 - [x] Goal-based nudges, Rest Mode & desktop pet companion
-- [x] Daily, weekly, and monthly local HTML time reports
-- [ ] Standalone installer/executable so no Python setup is required
+- [x] Daily, weekly, and monthly standalone HTML reports
+- [ ] Standalone executable/installer with no Python setup required
 - [ ] Multi-month trend charts & annual summary report
 
 ---

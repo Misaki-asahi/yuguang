@@ -244,9 +244,18 @@ class Store:
                          "sensitive": sensitive, "settled": settled, "error": str(exc)})
             return None
 
+    def _pending_path(self) -> Path:
+        """只有真实主库共用 config.PENDING_JSONL；demo.db 或测试库使用独立旁路文件，防止互相消费。"""
+        try:
+            if self.path.resolve() == Path(config.DB_PATH).resolve():
+                return Path(config.PENDING_JSONL)
+        except OSError:
+            pass
+        return self.path.with_suffix(".pending.jsonl")
+
     def replay_pending(self) -> int:
         """把上次写失败落到 jsonl 的采样补回来，恢复后不丢数据（4 节降级表）。"""
-        path = Path(config.PENDING_JSONL)
+        path = self._pending_path()
         if not path.exists():
             return 0
         try:
@@ -279,7 +288,9 @@ class Store:
 
     def _spill(self, obj: dict) -> None:
         try:
-            with open(config.PENDING_JSONL, "a", encoding="utf-8") as f:
+            p = self._pending_path()
+            p.parent.mkdir(parents=True, exist_ok=True)
+            with open(p, "a", encoding="utf-8") as f:
                 f.write(json.dumps(obj, ensure_ascii=False) + "\n")
         except OSError:
             log.error("写入兜底 jsonl 失败，本条数据丢失")
@@ -462,8 +473,9 @@ class Store:
                 raise
 
     def restore_analysis_preserving_locked(self, ws: int, we: int, rows: list) -> None:
-        """并发安全回写：仅替换窗口内非受保护行，保留事务时刻最新写入的 manual/user_rules/sensitive 行。"""
+        """并发安全回写：仅替换与 [ws, we) 重叠的非受保护行，保留事务时刻最新写入的锁定行。"""
         locked_srcs = ("user_rules", "manual", "sensitive")
+        now = int(time.time())
         with self._lock:
             try:
                 live_locked = self.conn.execute(
@@ -475,27 +487,31 @@ class Store:
                 ).fetchall()
                 prot_ranges = [(int(r["start_ts"]), int(r["end_ts"])) for r in live_locked]
                 self.conn.execute(
-                    "DELETE FROM analysis WHERE start_ts >= ? AND start_ts < ?"
+                    "DELETE FROM analysis WHERE start_ts < ? AND end_ts > ?"
                     " AND COALESCE(source,'') NOT IN ('user_rules', 'manual', 'sensitive')"
                     " AND COALESCE(activity,'') NOT LIKE '敏感窗口%'"
                     " AND COALESCE(activity,'') <> '（个人习惯）'",
-                    (int(ws), int(we)),
+                    (int(we), int(ws)),
                 )
                 non_locked = [
                     dict(r) for r in rows
-                    if (r["source"] or "") not in locked_srcs
-                    and "敏感窗口" not in str(r["activity"] or "")
-                    and str(r["activity"] or "") != "（个人习惯）"
+                    if (r.get("source") or "") not in locked_srcs
+                    and "敏感窗口" not in str(r.get("activity") or "")
+                    and str(r.get("activity") or "") != "（个人习惯）"
                 ]
                 trimmed = self._trim_against_ranges(non_locked, prot_ranges)
                 for r in trimmed:
+                    st_i = int(r["start_ts"])
+                    et_i = int(r["end_ts"])
                     self.conn.execute(
                         "INSERT INTO analysis(batch_id, date, start_ts, end_ts, activity, category,"
                         " on_task, confidence, evidence, source, created_ts)"
                         " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                        (r["batch_id"], r["date"], r["start_ts"], r["end_ts"], r["activity"],
-                         r["category"], r["on_task"], r["confidence"], r["evidence"],
-                         r["source"], r["created_ts"]))
+                        (r.get("batch_id") or f"{ws}-{we}", r.get("date") or day_of(st_i),
+                         st_i, et_i, r.get("activity", ""),
+                         r["category"], r.get("on_task"), float(r.get("confidence", 0) or 0),
+                         r.get("evidence", ""), r.get("source", "rules"),
+                         int(r.get("created_ts") or now)))
                 self._analysis_version += 1
                 self.conn.commit()
             except Exception:
@@ -782,23 +798,69 @@ class Store:
         )
 
     def set_block_on_task_manual(
-        self, day: str, start_ts: int, end_ts: int, on_task: bool | None
+        self,
+        day: str,
+        start_ts: int,
+        end_ts: int,
+        on_task: bool | None,
+        *,
+        revert: bool = False,
+        orig_source: str = "rules",
     ) -> bool:
-        """人工只校准「符合当时目标」时精确更新单个非 gap、非敏感时间块的 on_task。"""
+        """人工校准或撤销单个非 gap、非敏感时间块的 on_task。
+
+        revert=True 时按当时生效目标重新计算 on_task，并把原 manual 来源恢复为安全的 orig_source。
+        """
+        from .. import goalkind
+        from ..analyze import aggregate
+
+        safe_src = orig_source if orig_source in ("user_rules", "rules", "vlm") else "rules"
         with self._lock:
             try:
                 sens = self.conn.execute(
                     "SELECT 1 FROM analysis WHERE date=? AND start_ts < ? AND end_ts > ?"
-                    " AND (source = 'sensitive' OR activity LIKE '敏感窗口%') LIMIT 1",
+                    " AND (COALESCE(source,'') = 'sensitive' OR COALESCE(activity,'') LIKE '敏感窗口%') LIMIT 1",
                     (day, int(end_ts), int(start_ts)),
                 ).fetchone()
                 if sens is not None:
                     return False
+                blk = self.conn.execute(
+                    "SELECT id, category, on_task, activity FROM block"
+                    " WHERE date=? AND start_ts=? AND end_ts=? AND category <> 'gap' LIMIT 1",
+                    (day, int(start_ts), int(end_ts)),
+                ).fetchone()
+                if blk is None or "敏感窗口" in str(blk["activity"] or ""):
+                    return False
+
+                if revert:
+                    cat = str(blk["category"] or "")
+                    goal_row = self.conn.execute(
+                        "SELECT * FROM goal WHERE date=? AND started_ts <= ?"
+                        " ORDER BY started_ts DESC, id DESC LIMIT 1",
+                        (day, int(start_ts)),
+                    ).fetchone()
+                    if not goal_row or cat not in (aggregate.PRODUCTIVE | aggregate.CONSUMING):
+                        ot_val = None
+                    else:
+                        gk = goal_row["kind"] if "kind" in goal_row.keys() else "auto"
+                        ot_val = 1 if goalkind.allows(gk, goal_row["text"], cat) else 0
+                    self.conn.execute("UPDATE block SET on_task=? WHERE id=?", (ot_val, int(blk["id"])))
+                    self.conn.execute(
+                        "UPDATE analysis SET on_task=?,"
+                        " source=CASE WHEN COALESCE(source,'')='manual' THEN ? ELSE source END"
+                        " WHERE date=? AND start_ts < ? AND end_ts > ?"
+                        " AND COALESCE(source,'') <> 'sensitive'"
+                        " AND COALESCE(activity,'') NOT LIKE '敏感窗口%'",
+                        (ot_val, safe_src, day, int(end_ts), int(start_ts)),
+                    )
+                    self._analysis_version += 1
+                    self.conn.commit()
+                    return True
+
                 ot_val = None if on_task is None else (1 if bool(on_task) else 0)
                 cur = self.conn.execute(
-                    "UPDATE block SET on_task=? WHERE date=? AND start_ts=? AND end_ts=?"
-                    " AND category <> 'gap' AND activity NOT LIKE '敏感窗口%'",
-                    (ot_val, day, int(start_ts), int(end_ts)),
+                    "UPDATE block SET on_task=? WHERE id=?",
+                    (ot_val, int(blk["id"])),
                 )
                 if cur.rowcount:
                     self.conn.execute(
@@ -1013,5 +1075,15 @@ class Store:
     # ------------------------------------------------------------ 维护
     def prune(self, samples_days: int = 30) -> int:
         cutoff = int(time.time()) - samples_days * 86400
-        cur = self._exec("DELETE FROM sample WHERE ts < ?", (cutoff,))
-        return cur.rowcount or 0
+        with self._lock:
+            try:
+                cur = self.conn.execute("DELETE FROM sample WHERE ts < ?", (cutoff,))
+                removed = cur.rowcount or 0
+                # 同步清理辅助表中超期保留的窗口标题明细
+                self.conn.execute("DELETE FROM vlm_unknown WHERE ts < ?", (cutoff,))
+                self.conn.execute("DELETE FROM rule_conflict WHERE ts < ?", (cutoff,))
+                self.conn.commit()
+                return removed
+            except Exception:
+                self.conn.rollback()
+                raise

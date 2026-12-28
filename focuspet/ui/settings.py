@@ -19,8 +19,8 @@ from .. import config, maintenance
 from ..analyze import vlm
 from .theme import APP_STYLE
 
-PRIVACY = [("masked", "脱敏上云（裁掉任务栏后发给已配置的模型）"),
-           ("local", "全本地（仅允许本机 Ollama，硬拦截任何外部地址）"),
+PRIVACY = [("masked", "脱敏上云（裁掉任务栏后发给已配置的 HTTPS 模型）"),
+           ("local", "全本地（仅连本机回环接口，如本机 Ollama）"),
            ("meta_only", "只记元数据（绝不截图、不调外部模型）")]
 
 
@@ -32,12 +32,14 @@ def _network_state(cfg: dict, mode: str) -> str:
     model = str(cfg["analyze"].get("model") or "").strip()
     if mode == "local":
         if endpoint and vlm.is_local_endpoint(endpoint) and model:
-            return f"当前：全本地模式，仅连接本机 {endpoint}（{model}），绝不出本机"
+            return f"当前：全本地模式，仅连接本机回环 {endpoint}（{model}），绝不出本机"
         if endpoint and not vlm.is_local_endpoint(endpoint):
-            return f"当前：全本地模式已拦断云端地址（{endpoint}），现在完全不出本机"
-        return "当前：全本地模式，未配置本机模型地址，完全不联网"
+            return f"当前：全本地模式已拦断非本机地址（{endpoint}），现在完全不出本机"
+        return "当前：全本地模式，未配置本机回环模型地址，完全不联网"
     test_cfg = copy.deepcopy(cfg)
     test_cfg["privacy"]["mode"] = mode
+    if endpoint and not vlm.is_local_endpoint(endpoint) and not endpoint.lower().startswith("https://"):
+        return f"当前不联网：远端模型地址必须使用 https://（已拦截 {endpoint}）"
     if not vlm.enabled(test_cfg):
         return "当前不联网：未配置视觉模型或未设置 Key，截图与标题只留本机"
     return f"当前：发送至 {endpoint}（{model}），含裁掉任务栏的截图与窗口标题"
@@ -47,11 +49,11 @@ class SettingsDialog(QDialog):
     _clean_done = Signal(object, str)
 
     @staticmethod
-    def _add_form_row(form: QFormLayout, label_text: str, widget: QWidget) -> None:
+    def _add_form_row(form: QFormLayout, label_text: str, widget_or_layout) -> None:
         """统一三组表单左列标签宽度，保证全窗输入框左边缘严丝合缝在同一垂线（兼容高 DPI 缩放）。"""
         lbl = QLabel(label_text)
         lbl.setMinimumWidth(96)
-        form.addRow(lbl, widget)
+        form.addRow(lbl, widget_or_layout)
 
     @staticmethod
     def _make_section_card(title: str) -> tuple[QFrame, QFormLayout]:
@@ -59,14 +61,14 @@ class SettingsDialog(QDialog):
         card = QFrame()
         card.setObjectName("surface")
         lay = QVBoxLayout(card)
-        lay.setContentsMargins(14, 10, 14, 10)
-        lay.setSpacing(6)
+        lay.setContentsMargins(14, 9, 14, 9)
+        lay.setSpacing(5)
         hdr = QLabel(title)
         hdr.setObjectName("sectionTitle")
         lay.addWidget(hdr)
         form = QFormLayout()
-        form.setContentsMargins(0, 2, 0, 0)
-        form.setSpacing(6)
+        form.setContentsMargins(0, 1, 0, 0)
+        form.setSpacing(5)
         lay.addLayout(form)
         return card, form
 
@@ -111,21 +113,27 @@ class SettingsDialog(QDialog):
         self.shot_fullscreen.setChecked(bool(cfg["capture"].get("shot_fullscreen", False)))
         self._add_form_row(form, "", self.shot_fullscreen)
 
+        batch_budget = QHBoxLayout()
+        batch_budget.setSpacing(10)
         self.batch = QComboBox()
         self.batch.setFixedWidth(108)
         for m in (5, 10, 15, 30):
             self.batch.addItem(f"{m} 分钟", m)
         self.batch.setCurrentIndex(max(0, self.batch.findData(
             int(cfg["analyze"].get("batch_minutes", 15)))))
-        self._add_form_row(form, "分析批次", self.batch)
-
+        batch_budget.addWidget(self.batch)
+        batch_budget.addSpacing(14)
+        lbl_budget = QLabel("每日预算")
+        batch_budget.addWidget(lbl_budget)
         self.budget = QDoubleSpinBox()
         self.budget.setRange(0.0, 50.0)
         self.budget.setSingleStep(0.5)
         self.budget.setPrefix("¥ ")
         self.budget.setFixedWidth(108)
         self.budget.setValue(float(cfg["analyze"].get("daily_budget_cny", 2.0)))
-        self._add_form_row(form, "每日预算", self.budget)
+        batch_budget.addWidget(self.budget)
+        batch_budget.addStretch()
+        self._add_form_row(form, "分析批次", batch_budget)
 
         # ---------------------------------------------------------- 提醒与桌宠
         judge_box, jform = self._make_section_card("提醒与桌宠")
@@ -159,42 +167,52 @@ class SettingsDialog(QDialog):
         # ---------------------------------------------------------- 数据与缓存
         data_box, dform = self._make_section_card("数据与缓存")
 
+        ret_row = QHBoxLayout()
+        ret_row.setSpacing(10)
         self.shot_days = QSpinBox()
         self.shot_days.setRange(1, 365)
         self.shot_days.setSuffix(" 天")
         self.shot_days.setFixedWidth(108)
         self.shot_days.setValue(int(cfg["retention"].get("shots_days", 7)))
-        self._add_form_row(dform, "截图保留", self.shot_days)
-
+        ret_row.addWidget(self.shot_days)
+        ret_row.addSpacing(14)
+        lbl_sd = QLabel("明细保留")
+        ret_row.addWidget(lbl_sd)
         self.sample_days = QSpinBox()
         self.sample_days.setRange(1, 3650)
         self.sample_days.setSuffix(" 天")
         self.sample_days.setFixedWidth(108)
         self.sample_days.setValue(int(cfg["retention"].get("samples_days", 30)))
-        self._add_form_row(dform, "明细保留", self.sample_days)
+        ret_row.addWidget(self.sample_days)
+        ret_row.addStretch()
+        self._add_form_row(dform, "截图保留", ret_row)
 
         self.auto_clean = QCheckBox("启动时和每天出日报后自动清理")
         self.auto_clean.setChecked(bool(cfg["retention"].get("auto_clean", True)))
         self._add_form_row(dform, "", self.auto_clean)
 
         row = QHBoxLayout()
+        row.setSpacing(8)
         btn_shots = QPushButton("查看截图")
         btn_shots.clicked.connect(self._open_shots)
-        btn_data = QPushButton("打开工作区目录")
+        btn_data = QPushButton("打开目录")
         btn_data.clicked.connect(self._open_workspace)
         self.btn_clean = QPushButton("立即清理")
         self.btn_clean.clicked.connect(self._cleanup_now)
-        for b in (btn_shots, btn_data, self.btn_clean):
+        self.btn_rotate_token = QPushButton("作废旧日报令牌")
+        self.btn_rotate_token.setToolTip("立即轮换本机回写令牌，使所有已生成或误分享的旧日报 HTML 无法再修改本机数据")
+        self.btn_rotate_token.clicked.connect(self._rotate_token)
+        for b in (btn_shots, btn_data, self.btn_clean, self.btn_rotate_token):
             row.addWidget(b)
         dform.addRow(row)
-
-        hint = QLabel("点击「保存」后立即生效，配置仅保存在本机。")
-        hint.setObjectName("hint")
-        hint.setToolTip(f"配置文件路径：{config.CONFIG_PATH}")
 
         # 统一全应用弹窗按钮顺序：次操作「取消」在左，主操作「保存」在右
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
+        hint = QLabel("保存后立即生效")
+        hint.setObjectName("hint")
+        hint.setToolTip(f"配置文件路径：{config.CONFIG_PATH}")
+        btn_row.addWidget(hint)
         btn_row.addStretch()
         self.btn_cancel = QPushButton("取消")
         self.btn_cancel.clicked.connect(self.reject)
@@ -225,13 +243,12 @@ class SettingsDialog(QDialog):
         box.setSpacing(8)
         box.addWidget(scroll, 1)
         box.addWidget(sep)
-        box.addWidget(hint)
         box.addLayout(btn_row)
 
         screen = QGuiApplication.primaryScreen()
-        max_h = (screen.availableGeometry().height() - 48) if screen is not None else 880
-        ideal_h = min(880, content.sizeHint().height() + 148)
-        self.resize(560, min(ideal_h, max(580, max_h)))
+        max_h = (screen.availableGeometry().height() - 48) if screen is not None else 920
+        ideal_h = min(920, content.sizeHint().height() + 120)
+        self.resize(560, min(ideal_h, max(620, max_h)))
         self._force_closing = False
         self._refresh_net_hint()
         self._init_snapshot = self._current_snapshot()
@@ -354,25 +371,64 @@ class SettingsDialog(QDialog):
 
         threading.Thread(target=worker, daemon=True, name="settings-clean").start()
 
+    def _rotate_token(self) -> None:
+        if QMessageBox.question(
+            self,
+            "作废旧日报令牌",
+            "轮换后，此前已生成的所有日报 HTML 将无法再通过页面修改本机记录（重新打开日报即可恢复）。确定立即作废旧令牌吗？",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        ) != QMessageBox.Yes:
+            return
+        try:
+            rot_fn = getattr(self.app, "rotate_label_token", None) if self.app is not None else None
+            if callable(rot_fn):
+                rot_fn()
+            else:
+                from ..label_server import rotate_label_token
+                store = getattr(self.app, "store", None) if self.app is not None else None
+                if store is None:
+                    raise RuntimeError("当前未连接到本地数据库")
+                rotate_label_token(store)
+            QMessageBox.information(
+                self, "已轮换令牌",
+                "旧日报回写令牌已立即作废。需要继续校准时，从托盘或控制面板重新打开今日日报即可。"
+            )
+        except Exception as exc:
+            QMessageBox.warning(self, "轮换失败", str(exc))
+
     def _on_clean_done(self, res, err: str) -> None:
         self._clean_busy = False
         self.btn_clean.setEnabled(True)
         self.btn_clean.setText("立即清理")
-        if not self.isVisible():
-            return
+        notify_fn = getattr(self.app, "notify", None) if self.app is not None else None
         if err:
-            QMessageBox.warning(self, "清理失败", err)
+            if self.isVisible():
+                QMessageBox.warning(self, "清理失败", err)
+            elif callable(notify_fn):
+                notify_fn("数据清理失败", err)
             return
         if not isinstance(res, dict):
             return
         g_cnt = int(res.get("golden_shots_removed") or 0)
-        g_txt = f"、校准归档图 {g_cnt} 张" if g_cnt else ""
-        QMessageBox.information(
-            self, "清理完成",
-            f"删除截图目录 {res['shot_days_removed']} 个{g_txt}、"
-            f"日志 {res['log_files_removed']} 个、明细 {res['samples_removed']} 条\n"
-            f"释放 {maintenance.human_size(res['freed_bytes'])}，"
-            f"保留最近 {res['kept_days']} 天。")
+        dm_cnt = int(res.get("demo_shots_removed") or 0)
+        extra = ""
+        if g_cnt:
+            extra += f"、归档图 {g_cnt} 张"
+        if dm_cnt:
+            extra += f"、演示图目录 {dm_cnt} 个"
+        summary = (
+            f"删除截图目录 {res['shot_days_removed']} 个{extra}、"
+            f"日志 {res['log_files_removed']} 个、明细 {res['samples_removed']} 条，"
+            f"释放 {maintenance.human_size(res['freed_bytes'])}"
+        )
+        if self.isVisible():
+            QMessageBox.information(
+                self, "清理完成",
+                f"{summary}，保留最近 {res['kept_days']} 天。"
+            )
+        elif callable(notify_fn):
+            notify_fn("数据清理完成", summary)
 
     # ------------------------------------------------------------ 保存
     def apply(self) -> None:

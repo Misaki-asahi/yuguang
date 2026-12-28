@@ -885,6 +885,143 @@ rules:
                 finally:
                     store.close()
 
+    def test_r8_fill_unknowns_cross_start_overlap_pending_isolation_prune_and_ipc_auth(self):
+        import os
+        import socket
+        import time as _time
+        from focuspet import ipc, maintenance
+        from focuspet.analyze import vlm
+        from focuspet.analyze.rules import RuleSet
+        from focuspet.analyze.scheduler import Scheduler
+        from focuspet.capture.store import Store, day_bounds, day_of
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            usr_p = t / "user_rules.yaml"
+            rules_p = t / "rules.yaml"
+            rules_p.write_text("version: 1\nrules: []\n", encoding="utf-8")
+            rs = RuleSet(rules_p, user_path=usr_p)
+            cfg = copy.deepcopy(config.DEFAULTS)
+            cfg["analyze"]["mode"] = "local"
+            cfg["analyze"]["endpoint"] = "http://127.0.0.1:11434/v1"
+            cfg["analyze"]["model"] = "qwen2-vl"
+            cfg["analyze"]["batch_minutes"] = 5
+
+            real_pending = t / "pending.jsonl"
+            real_pending.write_text(
+                '{"kind":"sample","ts":1700000000,"proc":"Real.exe","title":"Real"}\n',
+                encoding="utf-8",
+            )
+            with (
+                patch.object(config, "DATA", t),
+                patch.object(config, "DB_PATH", t / "real.db"),
+                patch.object(config, "PENDING_JSONL", real_pending),
+                patch.object(config, "USER_RULES_PATH", usr_p),
+            ):
+                # 1) 非主库（如 demo.db）绝不消费真实 pending.jsonl
+                demo_store = Store(t / "demo.db")
+                try:
+                    self.assertTrue(real_pending.exists())
+                    self.assertEqual(demo_store.samples(1699999000, 1700001000), [])
+                finally:
+                    demo_store.close()
+
+                # 2) fill_unknowns 双向扩展覆盖跨窗口起点的未锁定行，绝不残留重叠双行
+                store = Store(t / "r8.db")
+                try:
+                    now = int(_time.time())
+                    day = day_of(now)
+                    d_start, _ = day_bounds(day)
+                    ws_base = max(d_start, now - 3600)
+                    ws_base = d_start + ((ws_base - d_start) // 900) * 900
+                    shot_p = t / "shots" / "r8.jpg"
+                    shot_p.parent.mkdir(parents=True, exist_ok=True)
+                    shot_p.write_bytes(b"\xff\xd8\xff\xe0" + b"0" * 32)
+                    # 旧 15 分钟分析行从 ws_base 到 ws_base+600（跨过 ws_base+300 边界），block unknown 从 ws_base+300 起
+                    store.bulk_insert_samples([
+                        (ws_base + s, "WeirdApp.exe", "未知任务", "shots/r8.jpg" if s % 300 == 15 else None, None, 0, 0, 1)
+                        for s in range(0, 600, 15)
+                    ])
+                    store.insert_analysis("old_cross", [{
+                        "start_ts": ws_base, "end_ts": ws_base + 540, "category": "unknown",
+                        "activity": "未识别", "on_task": None, "confidence": 0.3,
+                        "evidence": "规则", "source": "rules",
+                    }])
+                    store.replace_blocks(day, [{
+                        "start_ts": ws_base + 300, "end_ts": ws_base + 600, "category": "unknown",
+                        "activity": "未识别", "on_task": None, "confidence": 0.3,
+                    }])
+                    sched = Scheduler(cfg, store, rs)
+
+                    def fake_vlm(_cfg, batch):
+                        return ([{
+                            "start_ts": batch["start_ts"], "end_ts": batch["end_ts"],
+                            "category": "deep_work", "activity": "识别完成",
+                            "confidence": 0.9, "evidence": "ok",
+                        }], None)
+
+                    with patch.object(vlm, "analyze", side_effect=fake_vlm):
+                        done = sched.fill_unknowns(hours=3, force=True)
+                    self.assertGreaterEqual(done, 1)
+                    rows_after = sorted(
+                        store.analysis_overlapping(ws_base, ws_base + 600),
+                        key=lambda r: (int(r["start_ts"]), int(r["end_ts"])),
+                    )
+                    # 验证不存在重叠双行
+                    for a, b in zip(rows_after, rows_after[1:]):
+                        self.assertLessEqual(int(a["end_ts"]), int(b["start_ts"]))
+
+                    # 3) Store.prune 同步清理过期 vlm_unknown 与 rule_conflict；clean_demo_shots 清理过期演示图目录
+                    old_ts = int(_time.time()) - 40 * 86400
+                    store.record_vlm_unknown([{
+                        "ts": old_ts, "proc": "Old.exe", "title": "旧标题",
+                        "category": "learning", "confidence": 0.8, "activity": "学习",
+                    }])
+                    store._exec(
+                        "INSERT INTO rule_conflict(day, block_id, rule_cat, model_cat, proc, title, confidence, ts)"
+                        " VALUES(?,?,?,?,?,?,?,?)",
+                        ("2026-01-01", 1, "deep_work", "life", "Old.exe", "旧冲突", 0.8, old_ts),
+                    )
+                    store.prune(30)
+                    self.assertNotIn("Old.exe", [r["proc"] for r in store.vlm_unknowns(days=3650)])
+                    with store._lock:
+                        cnt_rc = store.conn.execute("SELECT COUNT(*) c FROM rule_conflict").fetchone()["c"]
+                    self.assertEqual(cnt_rc, 0)
+
+                    demo_old = t / "shots-demo" / "2026-01-01"
+                    demo_old.mkdir(parents=True, exist_ok=True)
+                    (demo_old / "a.jpg").write_bytes(b"jpg")
+                    os.utime(demo_old, (old_ts, old_ts))
+                    d_rem, b_rem = maintenance.clean_demo_shots(7, base=t / "shots-demo")
+                    self.assertEqual(d_rem, 1)
+                    self.assertGreater(b_rem, 0)
+                    self.assertFalse(demo_old.exists())
+                finally:
+                    store.close()
+
+            # 4) IPC 唤醒口令认证：错误口令不触发回调，正确口令触发回调
+            hits = []
+            port_file = t / "ipc.port"
+            with patch.object(ipc, "PORT_FILE", port_file):
+                ipc.serve(lambda: hits.append(True))
+                deadline = _time.time() + 2.0
+                while not port_file.exists() and _time.time() < deadline:
+                    _time.sleep(0.02)
+                ep = ipc._read_endpoint()
+                self.assertIsNotNone(ep)
+                port, _nonce = ep
+                with socket.create_connection(("127.0.0.1", port), timeout=1.0) as s:
+                    s.sendall(b"show wrong_nonce\n")
+                _time.sleep(0.15)
+                self.assertEqual(hits, [])
+                self.assertTrue(ipc.request_show(timeout=1.0))
+                deadline2 = _time.time() + 2.0
+                while not hits and _time.time() < deadline2:
+                    _time.sleep(0.02)
+                self.assertEqual(hits, [True])
+                ipc.cleanup()
+                self.assertFalse(port_file.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -217,15 +217,16 @@
   }
   .lbl-btn:hover,.lbl-ot:hover{border-color:var(--navy); color:var(--navy)}
   .lbl-btn.active,.lbl-ot.active{background:var(--navy); border-color:var(--navy); color:#FFFFFF; font-weight:600}
-  .lbl-btn.clear{color:var(--muted); margin-left:10px; border-style:dashed}
+  .lbl-btn.clear{color:var(--muted); border-style:dashed}
   .lbl-btn.lbl-undo{color:var(--amber); border-color:#D9B79A}
+  .lbl-input-wrap{display:flex; align-items:center; gap:6px; flex:1; min-width:200px; max-width:380px}
   .lbl-note,.lbl-kw{
-    font-family:inherit; flex:1; min-width:160px; max-width:320px; border:1px solid var(--line-strong); border-radius:6px;
+    font-family:inherit; flex:1; min-width:120px; max-width:320px; border:1px solid var(--line-strong); border-radius:6px;
     padding:4px 9px; font-size:var(--fs-1); color:var(--ink); background:var(--surface);
   }
   .lbl-save-btn{
     font-family:inherit; border:1px solid var(--line-strong); background:var(--surface); color:var(--sub);
-    border-radius:6px; padding:3px 9px; font-size:var(--fs-1); cursor:pointer; line-height:1.45;
+    border-radius:6px; padding:3px 9px; font-size:var(--fs-1); cursor:pointer; line-height:1.45; flex-shrink:0;
   }
   .lbl-save-btn:hover{border-color:var(--navy); color:var(--navy)}
   .lbl-proc-hint{font-size:var(--fs-1); color:var(--muted)}
@@ -256,6 +257,16 @@
   }
   .lightbox.open{display:flex}
   .lightbox img{max-width:92vw; max-height:90vh; border-radius:6px}
+  .lightbox-err{
+    display:none; color:#F6F7F5; background:rgba(23,27,33,.88); border:1px solid rgba(255,255,255,.22);
+    border-radius:6px; padding:14px 20px; font-size:var(--fs-2);
+  }
+  .lightbox.has-err img{display:none}
+  .lightbox.has-err .lightbox-err{display:block}
+  .shot-broken{
+    font-size:var(--fs-1); color:var(--muted); background:var(--surface-alt);
+    border:1px dashed var(--line-strong); border-radius:6px; padding:12px 14px;
+  }
   .lightbox-close{
     position:fixed; top:18px; right:22px; width:36px; height:36px; border-radius:50%;
     border:1px solid rgba(255,255,255,.35); background:rgba(23,27,33,.72); color:#FFFFFF;
@@ -352,9 +363,16 @@
   if(lb){
     var lbImg = document.createElement('img');
     lbImg.alt = '放大截图';
+    var lbErr = document.createElement('div');
+    lbErr.className = 'lightbox-err';
+    lbErr.textContent = '截图文件无法加载（可能已被清理或移动）';
+    lbImg.addEventListener('error', function(){ lb.classList.add('has-err'); });
+    lbImg.addEventListener('load', function(){ lb.classList.remove('has-err'); });
     lb.appendChild(lbImg);
+    lb.appendChild(lbErr);
     function openLb(img){
       lastFocus = document.activeElement;
+      lb.classList.remove('has-err');
       lbImg.src = img.src;
       lb.classList.add('open');
       document.body.classList.add('lb-open');
@@ -363,16 +381,29 @@
     function closeLb(){
       if(!lb.classList.contains('open')) return;
       lb.classList.remove('open');
+      lb.classList.remove('has-err');
       document.body.classList.remove('lb-open');
       if(lastFocus && typeof lastFocus.focus === 'function') lastFocus.focus();
     }
     if(lbClose){
       lbClose.addEventListener('click', function(e){ e.stopPropagation(); closeLb(); });
     }
+    function markShotBroken(img){
+      if(!img || img.getAttribute('data-broken') === '1') return;
+      img.setAttribute('data-broken', '1');
+      var tip = document.createElement('div');
+      tip.className = 'shot-broken';
+      tip.textContent = '截图文件无法加载（可能已被清理或移动）';
+      img.replaceWith(tip);
+    }
+    document.querySelectorAll('.ev img').forEach(function(img){
+      img.addEventListener('error', function(){ markShotBroken(img); });
+      if(img.complete && img.naturalWidth === 0){ markShotBroken(img); }
+    });
     document.addEventListener('click', function(e){
       if(e.target && e.target.tagName === 'IMG' && e.target.closest('.ev')){
         openLb(e.target);
-      } else if(e.target === lb || e.target === lbImg){
+      } else if(e.target === lb || e.target === lbImg || e.target === lbErr){
         closeLb();
       }
     });

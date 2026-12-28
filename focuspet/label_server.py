@@ -111,8 +111,8 @@ def _resolve_revert_orig(
     end_ts: int,
     item: dict,
     golden_path: Path | str | None,
-) -> tuple[str, str | None]:
-    """在修改 golden.json 前读取原始权威记录（不过滤空校准），防止撤销口盲信客户端伪造字段。
+) -> tuple[str, str | None, str]:
+    """在修改 golden.json 前读取原始权威记录 (orig_cat, orig_activity, orig_source)。
 
     若 golden.json 已有记录，强制以本机权威记录为准；若尚无记录，仅在库内该块确系人工修正时
     允许回退至经清洗的客户端原值，拒绝恶意篡改普通未校准时间块。
@@ -121,21 +121,23 @@ def _resolve_revert_orig(
     if saved is not None:
         orig_cat = str(saved.get("orig_category") or saved.get("current_category") or "").strip()
         raw_act = saved.get("orig_activity") or saved.get("current_activity")
-        return orig_cat, _sanitize_orig_activity(raw_act)
+        raw_src = str(saved.get("orig_source") or "").strip()
+        orig_src = raw_src if raw_src in ("user_rules", "rules", "vlm") else "rules"
+        return orig_cat, _sanitize_orig_activity(raw_act), orig_src
     if store is not None:
         blk = store.block_by_range(day, int(start_ts), int(end_ts))
         if blk is None:
-            return "", None
+            return "", None, "rules"
         act = str(blk["activity"] or "")
         is_manual_blk = act.startswith("人工修正") or any(
             (r["source"] or "") == "manual"
             for r in store.analysis_overlapping(int(start_ts), int(end_ts))
         )
         if not is_manual_blk:
-            return "", None
+            return "", None, "rules"
     orig_cat = str(item.get("orig_category") or "").strip()
     raw_act = item.get("orig_activity")
-    return orig_cat, _sanitize_orig_activity(raw_act)
+    return orig_cat, _sanitize_orig_activity(raw_act), "rules"
 
 
 def _maybe_apply_db(
@@ -147,13 +149,16 @@ def _maybe_apply_db(
     expected_on_task=None,
     *,
     revert: bool = False,
+    revert_on_task: bool = False,
     orig_activity: str | None = None,
+    orig_source: str = "rules",
 ) -> bool:
     """同步更新该段 block 与 analysis 表的类别、on_task 与来源（按稳定起止范围定位）。"""
     if not store:
         return False
     if hasattr(store, "is_sensitive_range") and store.is_sensitive_range(date, start_ts, end_ts):
         return False
+    safe_orig_src = orig_source if orig_source in ("user_rules", "rules", "vlm") else "rules"
     if revert:
         if cat not in golden.VALID_CATEGORIES and cat != "unknown":
             return False
@@ -166,10 +171,22 @@ def _maybe_apply_db(
             on_task=ot_arg,
             activity=orig_activity if orig_activity else None,
             evidence="已撤销人工校准，恢复原判分类",
-            source="rules",
-            confidence=0.3 if cat == "unknown" else 0.85,
+            source=safe_orig_src,
+            confidence=1.0 if safe_orig_src == "user_rules" else (0.3 if cat == "unknown" else 0.85),
+        )
+    if not cat and revert_on_task and hasattr(store, "set_block_on_task_manual"):
+        return store.set_block_on_task_manual(
+            date, int(start_ts), int(end_ts), None, revert=True, orig_source=safe_orig_src
         )
     if cat in golden.VALID_CATEGORIES:
+        # 防止无操作点击把原本未变更的规则/VLM 段误锁为 manual
+        blk = store.block_by_range(date, int(start_ts), int(end_ts))
+        if blk is not None:
+            cur_cat = str(blk["category"] or "")
+            cur_ot = None if blk["on_task"] is None else bool(blk["on_task"])
+            ot_unchanged = (expected_on_task is None) or (bool(expected_on_task) == cur_ot)
+            if cur_cat == cat and ot_unchanged:
+                return False
         ot_arg = expected_on_task if expected_on_task in (True, False) else "auto"
         return store.set_block_category_by_range(
             date,
@@ -180,8 +197,13 @@ def _maybe_apply_db(
             source="manual",
             confidence=1.0,
         )
-    # 分类为空但只校准了「符合当时目标（是/否）」时，仅更新该段的 on_task
+    # 分类为空但只校准了「符合当时目标（是/否）」时，仅更新该段的 on_task（同样检查是否真变化）
     if not cat and expected_on_task in (True, False) and hasattr(store, "set_block_on_task_manual"):
+        blk = store.block_by_range(date, int(start_ts), int(end_ts))
+        if blk is not None:
+            cur_ot = None if blk["on_task"] is None else bool(blk["on_task"])
+            if cur_ot == bool(expected_on_task):
+                return False
         return store.set_block_on_task_manual(date, int(start_ts), int(end_ts), bool(expected_on_task))
     return False
 
@@ -199,7 +221,7 @@ def _maybe_save_user_rule(
     """勾选「记住规则」时，将个人习惯写入本地 user_rules.yaml 并热生效。
 
     当请求来自日级作用域令牌时（store_verified_only=True），仅接受本机数据库该时段
-    实际记录到的窗口进程，严禁盲信客户端伪造的 meta.dominant_proc 写入全局规则。
+    实际记录到的窗口进程，且对多用途浏览器要求关键词长度 >= 2 并必须是该时段真实标题子串。
     """
     if not payload.get("remember_rule") or ruleset is None or cat not in golden.VALID_CATEGORIES:
         return None
@@ -220,9 +242,10 @@ def _maybe_save_user_rule(
         kw = golden._extract_keyword(title) if ruleset.is_multi_purpose(proc) else ""
     else:
         kw = str(raw_kw).strip()
-    # 日级受限令牌严禁将多用途浏览器整款软件（空关键词）写入全局个人规则；整款规则仅限桌面端设置
-    if store_verified_only and ruleset.is_multi_purpose(proc) and not kw:
-        return None
+    # 日级受限令牌严禁对多用途浏览器写空关键词、单字符或与该时段真实标题无关的全局规则
+    if store_verified_only and ruleset.is_multi_purpose(proc):
+        if not kw or len(kw) < 2 or not title or kw.lower() not in title.lower():
+            return None
     return ruleset.upsert_user_rule(
         proc,
         cat,
@@ -259,7 +282,10 @@ def _validate_golden_item(item: dict) -> tuple[str, int, int, str]:
 
 
 def _make_handler(store, ruleset: RuleSet, golden_path: Path | str | None,
-                  cfg: dict | None = None, token: str = ""):
+                  cfg: dict | None = None, token: str = "", token_getter=None):
+    def _current_token() -> str:
+        return str(token_getter()) if callable(token_getter) else str(token or "")
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args) -> None:
             log.debug("label_http: " + format, *args)
@@ -275,11 +301,14 @@ def _make_handler(store, ruleset: RuleSet, golden_path: Path | str | None,
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", f"Content-Type, {TOKEN_HEADER}")
 
-        def _send_json(self, status: int, obj: dict, cors: bool = True) -> None:
+        def _send_json(self, status: int, obj: dict, cors: bool = True, close: bool = False) -> None:
             body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
             self.send_response(status)
             if cors:
                 self._send_cors()
+            if close:
+                self.close_connection = True
+                self.send_header("Connection", "close")
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -297,24 +326,29 @@ def _make_handler(store, ruleset: RuleSet, golden_path: Path | str | None,
 
         def _guard_token(self, target_days: list[str] | None = None) -> str | None:
             """校验本机令牌：返回 'master' / 'day'；失败写响应并返回 None。"""
-            if not token:
+            cur_tok = _current_token()
+            if not cur_tok:
                 return "master"
             got = str(self.headers.get(TOKEN_HEADER) or "").strip()
             if not got:
                 self._send_json(401, {"ok": False, "error": "unauthorized"})
                 return None
             got_b = got.encode("utf-8")
-            master_b = token.encode("utf-8")
+            master_b = cur_tok.encode("utf-8")
             if secrets.compare_digest(got_b, master_b):
                 return "master"
-            if got.startswith("d1_") and target_days:
-                unique_days = {d for d in target_days if _valid_day(d)}
-                if len(unique_days) == 1:
-                    only_day = next(iter(unique_days))
-                    expected_b = derive_day_token(token, only_day).encode("utf-8")
-                    if expected_b and secrets.compare_digest(got_b, expected_b):
-                        return "day"
-                self._send_json(403, {"ok": False, "error": "token scope mismatch"})
+            if got.startswith("d1_"):
+                parts = got.split("_")
+                if len(parts) == 3 and _valid_day(parts[1]):
+                    sig_expected = derive_day_token(cur_tok, parts[1]).encode("utf-8")
+                    if sig_expected and secrets.compare_digest(got_b, sig_expected):
+                        # 签名本身合法，进一步校验目标日期是否完全匹配令牌所属日期
+                        unique_days = {d for d in (target_days or []) if _valid_day(d)}
+                        if len(unique_days) == 1 and next(iter(unique_days)) == parts[1]:
+                            return "day"
+                        self._send_json(403, {"ok": False, "error": "token scope mismatch"})
+                        return None
+                self._send_json(401, {"ok": False, "error": "unauthorized"})
                 return None
             self._send_json(401, {"ok": False, "error": "unauthorized"})
             return None
@@ -356,34 +390,50 @@ def _make_handler(store, ruleset: RuleSet, golden_path: Path | str | None,
                 return
             self._send_json(404, {"ok": False, "error": "not found"})
 
-        def _drain_small_body(self) -> None:
-            """在提前拒绝小体积 POST 请求前排空请求体，避免 Windows TCP 触发 RST (WinError 10053)。"""
+        def _drain_body_limited(self, max_bytes: int = 4096) -> None:
+            """在提前拒绝 POST 请求前按上限排空请求体，避免 Windows TCP 触发 RST (WinError 10053)。"""
             try:
                 cl = int(self.headers.get("Content-Length") or "0")
-                if 0 < cl <= 4096:
-                    self.rfile.read(cl)
+                if cl <= 0:
+                    return
+                to_read = min(cl, max_bytes)
+                old_to = self.connection.gettimeout()
+                try:
+                    self.connection.settimeout(0.5)
+                    left = to_read
+                    while left > 0:
+                        chunk = self.rfile.read(min(65536, left))
+                        if not chunk:
+                            break
+                        left -= len(chunk)
+                finally:
+                    try:
+                        self.connection.settimeout(old_to)
+                    except OSError:
+                        pass
             except Exception:
                 pass
 
         def _precheck_token_sig(self) -> bool:
             """在读取和解析 1MB 请求体前先验证令牌签名合法性（杜绝未认证请求消耗解析开销）。"""
-            if not token:
+            cur_tok = _current_token()
+            if not cur_tok:
                 return True
             got = str(self.headers.get(TOKEN_HEADER) or "").strip()
             if not got:
-                self._drain_small_body()
+                self._drain_body_limited(4096)
                 self._send_json(401, {"ok": False, "error": "unauthorized"})
                 return False
             got_b = got.encode("utf-8")
-            if secrets.compare_digest(got_b, token.encode("utf-8")):
+            if secrets.compare_digest(got_b, cur_tok.encode("utf-8")):
                 return True
             if got.startswith("d1_"):
                 parts = got.split("_")
                 if len(parts) == 3 and _valid_day(parts[1]):
-                    expected_b = derive_day_token(token, parts[1]).encode("utf-8")
+                    expected_b = derive_day_token(cur_tok, parts[1]).encode("utf-8")
                     if expected_b and secrets.compare_digest(got_b, expected_b):
                         return True
-            self._drain_small_body()
+            self._drain_body_limited(4096)
             self._send_json(401, {"ok": False, "error": "unauthorized"})
             return False
 
@@ -392,7 +442,7 @@ def _make_handler(store, ruleset: RuleSet, golden_path: Path | str | None,
                 return
             parsed = urlparse(self.path)
             if parsed.path not in ("/api/golden", "/api/rerender"):
-                self._drain_small_body()
+                self._drain_body_limited(4096)
                 self._send_json(404, {"ok": False, "error": "not found"})
                 return
 
@@ -402,7 +452,7 @@ def _make_handler(store, ruleset: RuleSet, golden_path: Path | str | None,
 
             ctype = str(self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
             if ctype != "application/json":
-                self._drain_small_body()
+                self._drain_body_limited(4096)
                 self._send_json(415, {"ok": False, "error": "仅接受 application/json"})
                 return
 
@@ -411,7 +461,9 @@ def _make_handler(store, ruleset: RuleSet, golden_path: Path | str | None,
             except ValueError:
                 length = 0
             if length <= 0 or length > MAX_BODY_BYTES:
-                self._send_json(400, {"ok": False, "error": "请求体大小无效"})
+                if length > MAX_BODY_BYTES:
+                    self._drain_body_limited(MAX_BODY_BYTES * 2)
+                self._send_json(400, {"ok": False, "error": "请求体大小无效"}, close=True)
                 return
             try:
                 raw = self.rfile.read(length)
@@ -456,11 +508,11 @@ def _make_handler(store, ruleset: RuleSet, golden_path: Path | str | None,
                                 and store.is_sensitive_range(day, st_i, et_i):
                             self._send_json(400, {"ok": False, "error": "敏感窗口段不允许校准或修改"})
                             return
-                    # 必须在 upsert 清空前先读取权威原分类/原活动，避免清空后丢失权威记录
-                    revert_map: list[tuple[str, str | None]] = [
+                    # 必须在 upsert 清空前先读取权威原分类/原活动/原来源，避免清空后丢失权威记录
+                    revert_map: list[tuple[str, str | None, str]] = [
                         _resolve_revert_orig(
                             store, day, st_i, et_i, item, golden_path,
-                        ) if item.get("revert_to_orig") else ("", None)
+                        ) if (item.get("revert_to_orig") or item.get("revert_on_task")) else ("", None, "rules")
                         for item, (day, st_i, et_i, _) in zip(data["items"], parsed_items)
                     ]
                     batch_entries = [
@@ -468,7 +520,11 @@ def _make_handler(store, ruleset: RuleSet, golden_path: Path | str | None,
                             {**it, "expected_category": "", "expected_on_task": None, "note": "",
                              "apply_to_db": False, "remember_rule": False, "is_protected": False}
                             if it.get("revert_to_orig")
-                            else {**it, "is_protected": True}
+                            else (
+                                {**it, "is_protected": False}
+                                if (it.get("revert_on_task") and not str(it.get("expected_category") or "").strip())
+                                else {**it, "is_protected": True}
+                            )
                         )
                         for it in data["items"]
                     ]
@@ -481,7 +537,7 @@ def _make_handler(store, ruleset: RuleSet, golden_path: Path | str | None,
                     rules_saved = 0
                     db_updated = 0
                     item_db_updated: list[bool] = []
-                    for item, (day, st_i, et_i, exp_cat), res, (orig_cat, orig_act) in zip(
+                    for item, (day, st_i, et_i, exp_cat), res, (orig_cat, orig_act, orig_src) in zip(
                         data["items"], parsed_items, res_list, revert_map
                     ):
                         row_upd = False
@@ -491,6 +547,16 @@ def _make_handler(store, ruleset: RuleSet, golden_path: Path | str | None,
                                 expected_on_task=res.get("expected_on_task"),
                                 revert=True,
                                 orig_activity=orig_act,
+                                orig_source=orig_src,
+                            ):
+                                db_updated += 1
+                                row_upd = True
+                        elif item.get("revert_on_task") and not res["expected_category"]:
+                            if _maybe_apply_db(
+                                store, day, st_i, et_i, "",
+                                expected_on_task=None,
+                                revert_on_task=True,
+                                orig_source=orig_src,
                             ):
                                 db_updated += 1
                                 row_upd = True
@@ -530,10 +596,11 @@ def _make_handler(store, ruleset: RuleSet, golden_path: Path | str | None,
                     self._send_json(400, {"ok": False, "error": "敏感窗口段不允许校准或修改"})
                     return
                 is_revert = bool(data.get("revert_to_orig"))
-                orig_cat, orig_act = (
+                is_revert_ot = bool(data.get("revert_on_task")) and not exp_cat
+                orig_cat, orig_act, orig_src = (
                     _resolve_revert_orig(
                         store, day, st_i, et_i, data, golden_path,
-                    ) if is_revert else ("", None)
+                    ) if (is_revert or is_revert_ot) else ("", None, "rules")
                 )
                 res = golden.upsert_label(
                     store,
@@ -542,11 +609,11 @@ def _make_handler(store, ruleset: RuleSet, golden_path: Path | str | None,
                     start_ts=st_i,
                     end_ts=et_i,
                     expected_category="" if is_revert else exp_cat,
-                    expected_on_task=None if is_revert else data.get("expected_on_task"),
+                    expected_on_task=None if (is_revert or is_revert_ot) else data.get("expected_on_task"),
                     note="" if is_revert else str(data.get("note") or ""),
                     golden_path=golden_path,
                     meta=data.get("meta") if isinstance(data.get("meta"), dict) else None,
-                    is_protected=(not is_revert),
+                    is_protected=(not is_revert and not is_revert_ot),
                 )
                 if is_revert:
                     res["db_updated"] = bool(orig_cat) and _maybe_apply_db(
@@ -554,6 +621,15 @@ def _make_handler(store, ruleset: RuleSet, golden_path: Path | str | None,
                         expected_on_task=None,
                         revert=True,
                         orig_activity=orig_act,
+                        orig_source=orig_src,
+                    )
+                    res["reverted"] = True
+                elif is_revert_ot:
+                    res["db_updated"] = _maybe_apply_db(
+                        store, day, st_i, et_i, "",
+                        expected_on_task=None,
+                        revert_on_task=True,
+                        orig_source=orig_src,
                     )
                     res["reverted"] = True
                 elif data.get("apply_to_db"):
@@ -612,13 +688,22 @@ class LabelServer:
         self._srv: _LocalHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
+    def rotate_token(self) -> str:
+        """热轮换本机主密钥：立即更新数据库与运行中服务内存令牌，作废所有历史日报旧令牌。"""
+        if self.store is not None:
+            self.token = rotate_label_token(self.store)
+        else:
+            self.token = secrets.token_urlsafe(24)
+        log.info("已热轮换本地标注服务令牌")
+        return self.token
+
     def start(self) -> bool:
         if self._srv is not None:
             return True
         try:
             handler = _make_handler(
                 self.store, self.ruleset, self.golden_path,
-                cfg=self.cfg, token=self.token,
+                cfg=self.cfg, token=self.token, token_getter=lambda: self.token,
             )
             self._srv = _LocalHTTPServer(("127.0.0.1", self.port), handler)
             self.port = int(self._srv.server_address[1])

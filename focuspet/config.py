@@ -85,7 +85,7 @@ DEFAULTS = {
         "sensitive_procs": [
             "KeePass.exe", "1Password.exe", "Bitwarden.exe", "KeePassXC.exe",
         ],
-        "sensitive_keywords": ["密码", "转账", "支付", "身份证", "银行卡"],
+        "sensitive_keywords": ["密码", "转账", "支付", "身份证", "银行卡", "网银", "网上银行", "手机银行"],
     },
     "retention": {
         "shots_days": 7,          # 截图只留一周（磁盘大头）
@@ -136,6 +136,64 @@ def ensure_dirs() -> None:
         d.mkdir(parents=True, exist_ok=True)
 
 
+def _sanitize_fields(cfg: dict) -> None:
+    """校验关键嵌套字段的类型与范围，非法类型回退默认值，避免合法 YAML 类型写错导致启动崩溃。"""
+    priv = cfg["privacy"]
+    # sensitive_procs / sensitive_keywords 必须是字符串列表（防止写成单个字符串被按字符拆解）
+    for key in ("sensitive_procs", "sensitive_keywords"):
+        val = priv.get(key)
+        if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+            _log.warning("配置 privacy.%s 类型非法（期望字符串列表），已恢复默认", key)
+            priv[key] = copy.deepcopy(DEFAULTS["privacy"][key])
+
+    strip = priv.get("strip_crop")
+    valid_strip = False
+    if isinstance(strip, (list, tuple)) and len(strip) == 4:
+        try:
+            l, t, r, b = (float(x) for x in strip)
+            if 0.0 <= l < r <= 1.0 and 0.0 <= t < b <= 1.0:
+                priv["strip_crop"] = [l, t, r, b]
+                valid_strip = True
+        except (TypeError, ValueError):
+            pass
+    if not valid_strip:
+        _log.warning("配置 privacy.strip_crop 无效，已恢复默认")
+        priv["strip_crop"] = copy.deepcopy(DEFAULTS["privacy"]["strip_crop"])
+
+    cap = cfg["capture"]
+    screens = cap.get("screens")
+    if not isinstance(screens, list) or not screens or not all(
+        isinstance(x, int) and not isinstance(x, bool) and x >= 0 for x in screens
+    ):
+        _log.warning("配置 capture.screens 无效，已恢复默认")
+        cap["screens"] = copy.deepcopy(DEFAULTS["capture"]["screens"])
+
+    for sec, key, lo, hi, as_type in (
+        ("capture", "window_poll_sec", 1, 60, int),
+        ("capture", "shot_interval_sec", 10, 86400, int),
+        ("capture", "idle_threshold_sec", 30, 7200, int),
+        ("capture", "max_shot_side", 320, 4096, int),
+        ("capture", "jpeg_quality", 20, 95, int),
+        ("analyze", "batch_minutes", 1, 120, int),
+        ("analyze", "max_tokens", 64, 16384, int),
+        ("analyze", "daily_budget_cny", 0.0, 1000.0, float),
+        ("retention", "shots_days", 1, 3650, int),
+        ("retention", "samples_days", 1, 3650, int),
+        ("retention", "logs_days", 1, 3650, int),
+    ):
+        raw_v = cfg[sec].get(key)
+        try:
+            if isinstance(raw_v, bool):
+                raise ValueError("bool")
+            num = as_type(raw_v)
+            if not (lo <= num <= hi):
+                raise ValueError("range")
+            cfg[sec][key] = num
+        except (TypeError, ValueError):
+            _log.warning("配置 %s.%s 无效（%r），已恢复默认", sec, key, raw_v)
+            cfg[sec][key] = DEFAULTS[sec][key]
+
+
 def load(path: Path | str | None = None) -> dict:
     """读取配置；文件损坏或缺少显式隐私档时按 fail-closed 降为 meta_only。"""
     ensure_dirs()
@@ -172,6 +230,7 @@ def load(path: Path | str | None = None) -> dict:
         old_ui = raw.get("ui") if isinstance(raw.get("ui"), dict) else {}
         if "pet_mode" not in old_ui and "pet_enabled" in old_ui:
             cfg["ui"]["pet_mode"] = "top" if old_ui["pet_enabled"] else "hidden"
+        _sanitize_fields(cfg)
         return cfg
     except Exception as exc:
         backup = path.with_suffix(f".broken-{time.strftime('%Y%m%d-%H%M%S')}.yaml")

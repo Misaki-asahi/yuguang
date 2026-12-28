@@ -105,6 +105,9 @@ rules:
         self.assertEqual(rs.classify("msedge.exe", "阿里云控制台 - Microsoft Edge").category, "shallow_work")
         self.assertEqual(rs.classify("msedge.exe", "openai/python: SDK - GitHub").category, "deep_work")
         self.assertTrue(rs.classify("msedge.exe", "微信支付确认页面").sensitive)
+        self.assertTrue(rs.classify("msedge.exe", "招商银行网上银行 - Microsoft Edge").sensitive)
+        self.assertTrue(rs.classify("chrome.exe", "中国工商银行个人网银").sensitive)
+        self.assertTrue(rs.classify("msedge.exe", "支付宝 - 账单明细").sensitive)
         self.assertTrue(rs.is_volatile("Gemini.exe"))
         self.assertTrue(rs.is_volatile("Qoder CN.exe"))
 

@@ -172,6 +172,18 @@ def _resolves_to_any_loopback(url: str) -> bool:
         return False
 
 
+def _is_secure_remote_endpoint(url: str) -> bool:
+    """非回环远端模型端点必须使用 https://，杜绝明文 HTTP 发送截图与 API Key。"""
+    from urllib.parse import urlparse
+    if is_local_endpoint(url):
+        return True
+    try:
+        parsed = urlparse(str(url or "").strip())
+        return parsed.scheme == "https" and bool((parsed.hostname or "").strip())
+    except Exception:
+        return False
+
+
 def _parse_bool(val) -> bool | None:
     if isinstance(val, bool):
         return val
@@ -200,6 +212,9 @@ def enabled(cfg: dict) -> bool:
         return False
     # 全本地隐私档或 analyze.mode == "local" 均硬拦截任何非回环地址
     if (priv == "local" or a_mode == "local") and not is_local_endpoint(endpoint):
+        return False
+    # 非回环远端端点强制使用 HTTPS，杜绝明文外发截图与 API Key
+    if not _is_secure_remote_endpoint(endpoint):
         return False
     # 云端模式下没有 key 就等于没配：否则批次会白切到 15 分钟，每批再报一次「未设置 Key」
     if a_mode == "cloud" and priv != "local" and not config.env_key(cfg):
@@ -304,6 +319,8 @@ def _post(cfg: dict, payload: dict) -> tuple[str | None, str | None]:
     is_loopback = is_local_endpoint(url)
     if (priv == "local" or a_mode == "local") and not is_loopback:
         return None, f"当前为本地模式，已拦截非本机接口地址：{url}"
+    if not _is_secure_remote_endpoint(url):
+        return None, f"非本机模型地址必须使用 https://：{url}"
 
     key = config.env_key(cfg)
     if not key and a_mode == "cloud" and priv != "local":
@@ -405,16 +422,23 @@ def validate(data: dict | None, win_start: int, win_end: int,
     return out
 
 
-def analyze(cfg: dict, batch: dict) -> tuple[list[dict] | None, str | None]:
-    """返回 (segments, error)。None 表示这一批失败，上层应降级而不是编造。"""
+def analyze(cfg: dict, batch: dict, on_attempt=None) -> tuple[list[dict] | None, str | None]:
+    """返回 (segments, error)。None 表示这一批失败，上层应降级而不是编造。
+
+    可选回调 on_attempt(attempt_idx) 在每次真正发起 _post 请求前调用；返回 False 时中止重试（用于预算硬控制）。
+    """
     payload = build_messages(cfg, batch)
-    retries = int(cfg["analyze"].get("retry", 2))
+    retries = max(0, int(cfg["analyze"].get("retry", 2)))
     err = None
     for attempt in range(retries + 1):
+        if callable(on_attempt) and not on_attempt(attempt):
+            err = "已达到每日预算上限，停止重试"
+            break
         text, err = _post(cfg, payload)
         if text is None:
             log.warning("模型调用失败（第 %d 次）：%s", attempt + 1, err)
-            time.sleep(min(2 ** attempt, 8))
+            if attempt < retries:
+                time.sleep(min(2 ** attempt, 8))
             continue
         try:
             segs = validate(parse_json(text), batch["start_ts"], batch["end_ts"],
